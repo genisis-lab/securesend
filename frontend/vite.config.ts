@@ -1,11 +1,29 @@
-import { defineConfig } from "vite";
+import { defineConfig, Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import { VitePWA } from "vite-plugin-pwa";
+
+/** The local Worker origins that index.html's CSP allows for `npm run dev`. */
+const DEV_CSP_SOURCES = /\s+(?:ws|http):\/\/localhost:8787/g;
+
+/**
+ * Production builds drop the localhost Worker from the CSP meta tag, so the
+ * shipped page only allows the deployed signaling Worker. Dev keeps it.
+ */
+export function stripDevCsp(): Plugin {
+  return {
+    name: "securesend-strip-dev-csp",
+    apply: "build",
+    transformIndexHtml(html) {
+      return html.replace(DEV_CSP_SOURCES, "");
+    },
+  };
+}
 
 // https://vitejs.dev/config/
 export default defineConfig({
   plugins: [
     react(),
+    stripDevCsp(),
     VitePWA({
       // injectManifest: we ship our own service worker (src/sw.ts) so we can
       // handle the POST file-share-target. The plugin still injects the

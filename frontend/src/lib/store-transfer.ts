@@ -273,7 +273,7 @@ async function uploadIntoSlot(opts: {
         lastErr = new Error(message);
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") {
-          throw new Error("cancelled");
+          throw new Error("cancelled", { cause: err });
         }
         if (err instanceof NonRetryableUploadError) throw err;
         lastErr = err;
