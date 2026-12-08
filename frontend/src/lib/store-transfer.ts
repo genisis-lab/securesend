@@ -17,17 +17,28 @@
  *   Frames for all files are concatenated in manifest order. The manifest lists
  *   each file's transferId, size, mime, totalChunks, chunkSize and the byte
  *   offset/length of its frame region within the blob.
+ *
+ * On download every frame must carry the index the manifest says belongs at
+ * that position, and its AAD is built from that EXPECTED index, so storage
+ * can't swap, repeat or drop chunks without decryption failing.
+ *
+ * Formats: version 2 (current) marks the stored manifest with a "2:" prefix
+ * and uses the v2 KDF parameters and chunk AAD. Version 1 transfers (no
+ * prefix) still open with the old parameters until they expire.
  */
 
 import {
   decryptChunk,
+  deriveBurnToken,
   deriveStoredAesKey,
   encryptChunk,
   generateIV,
   randomBytes,
   bytesToBase64,
   base64ToBytes,
+  sha256Base64Url,
   toArrayBuffer,
+  type StoreFormat,
 } from "./crypto";
 import {
   buildChunkAAD,
@@ -53,8 +64,24 @@ interface ManifestEntry extends FileMetadata {
 }
 
 interface Manifest {
-  version: 1;
+  version: StoreFormat;
   files: ManifestEntry[];
+}
+
+/** Prefix on the stored manifest string that marks a version-2 transfer. */
+const MANIFEST_V2_PREFIX = "2:";
+
+function manifestAad(format: StoreFormat): Uint8Array {
+  return new TextEncoder().encode(
+    format === 1 ? "securesend/store/manifest" : "securesend/v2/store/manifest",
+  );
+}
+
+/** Thrown when a downloaded frame isn't the one the manifest expects there. */
+function chunkOrderError(): Error {
+  return new Error(
+    "This stored transfer was altered (its chunks are out of order). It can't be decrypted safely.",
+  );
 }
 
 function httpBase(): string {
@@ -107,6 +134,8 @@ class NonRetryableUploadError extends Error {}
 export interface StoreUploadResult {
   /** Storage id to embed in the invite link. */
   id: string;
+  /** Owner token: lets this sender delete the stored copy before expiry. */
+  token: string;
   /** Server-reported expiry (epoch ms). */
   expiresAt: number;
 }
@@ -138,7 +167,12 @@ export async function uploadStored(opts: {
   const ciphertextBytes = files.reduce((total, file) => total + file.size +
     Math.max(1, Math.ceil(file.size / chunkSize)) * 32, 0);
   const query = new URLSearchParams({ size: String(ciphertextBytes) });
-  if (burn) query.set("burn", "1");
+  if (burn) {
+    // Register the hash of a burn token derived from the link secret, so only
+    // someone holding the full link can burn this transfer.
+    query.set("burn", "1");
+    query.set("burnHash", await sha256Base64Url(await deriveBurnToken(linkSecret)));
+  }
   // 1. Create a storage slot + R2 multipart upload.
   const createRes = await fetchSafe(
     `${httpBase()}/api/store?${query}`,
@@ -165,6 +199,32 @@ export async function uploadStored(opts: {
     partSize: number;
   };
   const PART = partSize || 10 * 1024 * 1024;
+
+  try {
+    const expiresAt = await uploadIntoSlot({
+      id, token, PART, files, key, salt, chunkSize, onProgress, signal,
+    });
+    return { id, token, expiresAt };
+  } catch (err) {
+    // Cancelled or failed: remove the slot and abort its multipart upload now
+    // instead of leaving ciphertext parts in storage until expiry.
+    await deleteStored(id, token).catch(() => undefined);
+    throw err;
+  }
+}
+
+async function uploadIntoSlot(opts: {
+  id: string;
+  token: string;
+  PART: number;
+  files: File[];
+  key: CryptoKey;
+  salt: Uint8Array;
+  chunkSize: number;
+  onProgress: (p: TransferProgress) => void;
+  signal?: AbortSignal;
+}): Promise<number> {
+  const { id, token, PART, files, key, salt, chunkSize, onProgress, signal } = opts;
 
   const totalBytes = files.reduce((n, f) => n + f.size, 0);
   const uploadedParts: { partNumber: number; etag: string }[] = [];
@@ -310,11 +370,10 @@ export async function uploadStored(opts: {
   }
 
   // 3. Encrypt the manifest with the same key (its own IV + AAD).
-  const manifest: Manifest = { version: 1, files: entries };
+  const manifest: Manifest = { version: 2, files: entries };
   const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
   const manifestIv = generateIV();
-  const manifestAad = new TextEncoder().encode("securesend/store/manifest");
-  const manifestCt = await encryptChunk(key, manifestIv, manifestBytes, manifestAad);
+  const manifestCt = await encryptChunk(key, manifestIv, manifestBytes, manifestAad(2));
   const manifestEnvelope = new Uint8Array(
     salt.length + manifestIv.length + manifestCt.length,
   );
@@ -330,7 +389,7 @@ export async function uploadStored(opts: {
       headers: { "Content-Type": "application/json", "X-Token": token },
       body: JSON.stringify({
         parts: uploadedParts,
-        manifest: bytesToBase64(manifestEnvelope),
+        manifest: MANIFEST_V2_PREFIX + bytesToBase64(manifestEnvelope),
         size: byteCursor,
       }),
       signal,
@@ -372,7 +431,16 @@ export async function uploadStored(opts: {
     /* keep fallback */
   }
 
-  return { id, expiresAt };
+  return expiresAt;
+}
+
+/** Delete a stored transfer (or abort an unfinished upload) with its owner token. */
+export async function deleteStored(id: string, token: string): Promise<void> {
+  const res = await fetchSafe(`${httpBase()}/api/store/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    headers: { "X-Token": token },
+  });
+  if (!res.ok) throw new Error(`Couldn't delete the stored copy (HTTP ${res.status}).`);
 }
 
 /** Does a stored transfer exist (and is it still available)? */
@@ -409,7 +477,7 @@ export async function downloadStored(opts: {
   const { id, linkSecret, passphrase, onProgress } = opts;
 
   // 1. Fetch + decrypt the manifest (shared with the streaming path).
-  const { key, manifest, burn } = await fetchManifest(id, linkSecret, passphrase);
+  const { key, manifest, burn, format } = await fetchManifest(id, linkSecret, passphrase);
 
   // 2. Download the ciphertext blob, resuming via HTTP Range if the network
   //    drops mid-download (so a blip doesn't restart a large fetch from zero).
@@ -455,7 +523,10 @@ export async function downloadStored(opts: {
       const frame = region.subarray(cursor, cursor + fLen);
       cursor += fLen;
       const { iv, chunkIndex: idx, ciphertext } = unpackFrame(frame);
-      const aad = buildChunkAAD(entry, idx);
+      // The frame must be the one the (authenticated) manifest expects here,
+      // and the AAD uses the expected index, so reordering can't slip by.
+      if (idx !== chunkIndex) throw chunkOrderError();
+      const aad = buildChunkAAD(entry, chunkIndex, format);
       const plain = await decryptChunk(key, iv, ciphertext, aad);
       parts.push(plain);
       doneBytes += plain.length;
@@ -483,11 +554,15 @@ export async function downloadStored(opts: {
   return { items, burn };
 }
 
-/** Tell the server to burn (delete) a burn-after-download transfer. */
-export async function burnStored(id: string): Promise<void> {
+/**
+ * Tell the server to burn (delete) a burn-after-download transfer. The burn
+ * token is derived from the link secret, proving we hold the full link.
+ */
+export async function burnStored(id: string, linkSecret: string): Promise<void> {
   try {
     await fetch(`${httpBase()}/api/store/${encodeURIComponent(id)}/burn`, {
       method: "POST",
+      headers: { "X-Burn-Token": await deriveBurnToken(linkSecret) },
     });
   } catch {
     /* best effort; expiry will clean up regardless */
@@ -520,7 +595,7 @@ export async function downloadStoredToDisk(opts: {
 }): Promise<StreamDownloadResult> {
   const { id, linkSecret, passphrase, onProgress } = opts;
 
-  const { key, manifest, burn } = await fetchManifest(id, linkSecret, passphrase);
+  const { key, manifest, burn, format } = await fetchManifest(id, linkSecret, passphrase);
   if (manifest.files.length !== 1) {
     throw new Error("Streaming is only supported for single-file transfers.");
   }
@@ -547,9 +622,17 @@ export async function downloadStoredToDisk(opts: {
   let doneBytes = 0;
   let failed: Error | null = null;
 
+  let expectedIndex = 0;
   const deframer = new StreamDeframer(schedule, async (frame) => {
     const { iv, chunkIndex, ciphertext } = unpackFrame(frame);
-    const aad = buildChunkAAD(entry, chunkIndex);
+    // Frames arrive in schedule order; each must carry the index expected at
+    // its position, and the AAD uses that expected index.
+    const expected = expectedIndex++;
+    if (chunkIndex !== expected) {
+      failed = chunkOrderError();
+      throw failed;
+    }
+    const aad = buildChunkAAD(entry, expected, format);
     let plain: Uint8Array;
     try {
       plain = await decryptChunk(key, iv, ciphertext, aad);
@@ -590,7 +673,7 @@ export async function downloadStoredToDisk(opts: {
 
   await sink.close();
   // Burn-after-download: delete the stored copy now that it's saved.
-  if (burn) await burnStored(id);
+  if (burn) await burnStored(id, linkSecret);
   return {
     savedToDisk: sink.kind === "stream",
     files: [{ name: entry.name, size: entry.size, mime: entry.mime }],
@@ -747,30 +830,37 @@ async function fetchManifest(
   id: string,
   linkSecret: string,
   passphrase?: string,
-): Promise<{ key: CryptoKey; manifest: Manifest; burn: boolean }> {
+): Promise<{ key: CryptoKey; manifest: Manifest; burn: boolean; format: StoreFormat }> {
   const metaRes = await fetchSafe(
     `${httpBase()}/api/store/${encodeURIComponent(id)}/meta`,
   );
   if (metaRes.status === 404) throw new Error("This transfer no longer exists.");
   if (metaRes.status === 410) throw new Error("This transfer has expired.");
   if (!metaRes.ok) throw new Error(`Could not load transfer (HTTP ${metaRes.status})`);
-  const { manifest: manifestB64, burn } = (await metaRes.json()) as {
+  const { manifest: storedManifest, burn } = (await metaRes.json()) as {
     manifest: string;
     burn?: boolean;
   };
-  if (!manifestB64) throw new Error("Transfer manifest missing.");
+  if (!storedManifest) throw new Error("Transfer manifest missing.");
 
-  const env = base64ToBytes(manifestB64);
+  // "2:" marks the current format; transfers stored before v2 have no prefix.
+  // The prefix only selects which parameters to try: the manifest is
+  // authenticated under a key and AAD that differ per format, so a server
+  // that strips or adds it just makes decryption fail.
+  const format: StoreFormat = storedManifest.startsWith(MANIFEST_V2_PREFIX) ? 2 : 1;
+  const env = base64ToBytes(
+    format === 2 ? storedManifest.slice(MANIFEST_V2_PREFIX.length) : storedManifest,
+  );
   const salt = env.subarray(0, 16);
   const manifestIv = env.subarray(16, 16 + IV_LENGTH);
   const manifestCt = env.subarray(16 + IV_LENGTH);
 
-  const key = await deriveStoredAesKey(linkSecret, salt, passphrase);
-  const manifestAad = new TextEncoder().encode("securesend/store/manifest");
+  const key = await deriveStoredAesKey(linkSecret, salt, passphrase, format);
   try {
-    const manifestBytes = await decryptChunk(key, manifestIv, manifestCt, manifestAad);
+    const manifestBytes = await decryptChunk(key, manifestIv, manifestCt, manifestAad(format));
     const manifest = JSON.parse(new TextDecoder().decode(manifestBytes)) as Manifest;
-    return { key, manifest, burn: !!burn };
+    if (manifest.version !== format) throw new Error("manifest version mismatch");
+    return { key, manifest, burn: !!burn, format };
   } catch {
     throw new Error(
       "Couldn't decrypt this transfer. The link may be incomplete or the passphrase is wrong.",

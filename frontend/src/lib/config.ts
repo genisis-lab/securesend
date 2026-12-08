@@ -58,15 +58,20 @@ export function getIceServers(): RTCIceServer[] {
 /**
  * Fetch ICE servers (including short-lived TURN credentials) from the signaling
  * Worker's `/api/ice` endpoint. TURN dramatically improves connection success
- * for peers behind symmetric / carrier-grade NAT. Falls back to the static
- * env-var list (STUN) if the endpoint is unavailable.
+ * for peers behind symmetric / carrier-grade NAT. The Worker only issues
+ * credentials for a room with both peers connected, so the room id is
+ * required. Falls back to the static env-var list (STUN) if the endpoint is
+ * unavailable or refuses.
  */
-export async function fetchIceServers(): Promise<RTCIceServer[]> {
+export async function fetchIceServers(roomId?: string | null): Promise<RTCIceServer[]> {
   const httpBase = SIGNAL_URL.replace(/^ws:/, "http:")
     .replace(/^wss:/, "https:")
     .replace(/\/+$/, "");
   try {
-    const res = await fetch(`${httpBase}/api/ice`, { cache: "no-store" });
+    if (!roomId) throw new Error("no room");
+    const res = await fetch(`${httpBase}/api/ice?room=${encodeURIComponent(roomId)}`, {
+      cache: "no-store",
+    });
     if (res.ok) {
       const data = (await res.json()) as { iceServers?: RTCIceServer[] };
       if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {

@@ -16,7 +16,7 @@
  *     HKDF-SHA-256 to derive a uniformly random AES-256-GCM key. HKDF also
  *     binds the key to a context string and an optional salt.
  * 5.  Optional passphrase: if the inviter sets a passphrase, we additionally
- *     mix a PBKDF2-derived value into the HKDF `info`, so deriving the AES key
+ *     mix a PBKDF2-derived value (600k iterations) into the HKDF input, so deriving the AES key
  *     also requires knowing the passphrase. This defends against a malicious
  *     party who obtains the invite link.
  * 6.  Files are encrypted chunk-by-chunk with AES-256-GCM. Every chunk uses a
@@ -36,8 +36,25 @@ const ECDH_CURVE = "P-256";
 /** AES-GCM standard nonce length in bytes (96 bits, recommended by NIST). */
 export const IV_LENGTH = 12;
 
-/** Context string baked into HKDF so derived keys are domain-separated. */
-const HKDF_INFO_BASE = "securesend/v1/aes-256-gcm";
+/**
+ * HKDF context strings, so keys are domain-separated by protocol version and
+ * transfer mode. v1 is kept only to open stored transfers made before v2.
+ */
+const HKDF_INFO_V1 = "securesend/v1/aes-256-gcm";
+const HKDF_INFO_LIVE = "securesend/v2/live/aes-256-gcm";
+const HKDF_INFO_STORE = "securesend/v2/store/aes-256-gcm";
+const HKDF_INFO_BURN = "securesend/v2/store/burn-token";
+
+/**
+ * PBKDF2-SHA256 iteration counts for passphrases. 600,000 follows OWASP's
+ * current recommendation; 100,000 is the v1 value, kept only to open stored
+ * transfers created before v2.
+ */
+export const PBKDF2_ITERATIONS = 600_000;
+export const PBKDF2_ITERATIONS_V1 = 100_000;
+
+/** Stored-transfer format versions (see store-transfer.ts). */
+export type StoreFormat = 1 | 2;
 
 // ---------------------------------------------------------------------------
 // Base64 helpers (URL-safe variants used for invite payloads).
@@ -182,7 +199,7 @@ export async function deriveSharedAesKey(
     ikmParts.push(new TextEncoder().encode(linkSecret));
   }
   if (passphrase) {
-    ikmParts.push(await stretchPassphrase(passphrase, salt));
+    ikmParts.push(await stretchPassphrase(passphrase, salt, PBKDF2_ITERATIONS));
   }
   const ikm = concatBytes(ikmParts);
 
@@ -201,7 +218,7 @@ export async function deriveSharedAesKey(
       name: "HKDF",
       hash: "SHA-256",
       salt: toArrayBuffer(salt),
-      info: toArrayBuffer(new TextEncoder().encode(HKDF_INFO_BASE)),
+      info: toArrayBuffer(new TextEncoder().encode(HKDF_INFO_LIVE)),
     },
     hkdfKey,
     { name: "AES-GCM", length: 256 },
@@ -233,15 +250,24 @@ export async function deriveSharedAesKey(
  * @param linkSecret  High-entropy secret from the invite link fragment.
  * @param salt        Random per-transfer salt (public; stored with the blob).
  * @param passphrase  Optional passphrase, PBKDF2-stretched into the IKM.
+ * @param format      Stored-transfer format: 2 for new uploads, 1 to open
+ *                    transfers created before v2 (weaker KDF parameters).
  */
 export async function deriveStoredAesKey(
   linkSecret: string,
   salt: Uint8Array,
   passphrase?: string,
+  format: StoreFormat = 2,
 ): Promise<CryptoKey> {
   const ikmParts: Uint8Array[] = [new TextEncoder().encode(linkSecret)];
   if (passphrase) {
-    ikmParts.push(await stretchPassphrase(passphrase, salt));
+    ikmParts.push(
+      await stretchPassphrase(
+        passphrase,
+        salt,
+        format === 1 ? PBKDF2_ITERATIONS_V1 : PBKDF2_ITERATIONS,
+      ),
+    );
   }
   const ikm = concatBytes(ikmParts);
 
@@ -258,7 +284,9 @@ export async function deriveStoredAesKey(
       name: "HKDF",
       hash: "SHA-256",
       salt: toArrayBuffer(salt),
-      info: toArrayBuffer(new TextEncoder().encode(HKDF_INFO_BASE)),
+      info: toArrayBuffer(
+        new TextEncoder().encode(format === 1 ? HKDF_INFO_V1 : HKDF_INFO_STORE),
+      ),
     },
     hkdfKey,
     { name: "AES-GCM", length: 256 },
@@ -271,12 +299,50 @@ export async function deriveStoredAesKey(
 }
 
 /**
- * Stretch a low-entropy passphrase with PBKDF2-SHA256 (100k iterations) into
- * 256 bits of key material. The salt is the per-transfer HKDF salt.
+ * Derive the burn token for a stored transfer from its link secret. The
+ * sender registers SHA-256(token) with the server at upload; the recipient
+ * presents the token to burn the transfer, so knowing the store id alone
+ * (it appears in request logs) is not enough to delete it. One-way: the
+ * token reveals nothing about the link secret.
+ */
+export async function deriveBurnToken(linkSecret: string): Promise<string> {
+  const hkdfKey = await crypto.subtle.importKey(
+    "raw",
+    toArrayBuffer(new TextEncoder().encode(linkSecret)),
+    "HKDF",
+    false,
+    ["deriveBits"],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: new ArrayBuffer(0),
+      info: toArrayBuffer(new TextEncoder().encode(HKDF_INFO_BURN)),
+    },
+    hkdfKey,
+    256,
+  );
+  return bytesToBase64Url(new Uint8Array(bits));
+}
+
+/** SHA-256 of a UTF-8 string, base64url-encoded without padding. */
+export async function sha256Base64Url(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    toArrayBuffer(new TextEncoder().encode(value)),
+  );
+  return bytesToBase64Url(new Uint8Array(digest));
+}
+
+/**
+ * Stretch a low-entropy passphrase with PBKDF2-SHA256 into 256 bits of key
+ * material. The salt is the per-transfer HKDF salt.
  */
 async function stretchPassphrase(
   passphrase: string,
   salt: Uint8Array,
+  iterations: number,
 ): Promise<Uint8Array> {
   const pbkdf2Key = await crypto.subtle.importKey(
     "raw",
@@ -291,7 +357,7 @@ async function stretchPassphrase(
         name: "PBKDF2",
         hash: "SHA-256",
         salt: toArrayBuffer(salt),
-        iterations: 100_000,
+        iterations,
       },
       pbkdf2Key,
       256,

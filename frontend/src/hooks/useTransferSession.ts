@@ -65,6 +65,10 @@ export function useTransferSession() {
     sessionRef.current?.confirmSaved();
   }, []);
 
+  const deleteStoredTransfer = useCallback(() => {
+    return sessionRef.current?.deleteStoredTransfer();
+  }, []);
+
   const cancel = useCallback(() => {
     sessionRef.current?.cancel();
   }, []);
@@ -92,6 +96,7 @@ export function useTransferSession() {
     chooseLiveSaveLocation,
     skipLiveSaveLocation,
     confirmSaved,
+    deleteStoredTransfer,
     cancel,
     reset,
   };

@@ -27,6 +27,8 @@ interface Props {
   ) => void;
   onCancel: () => void;
   onReset: () => void;
+  /** Store mode: delete the uploaded copy from the server right away. */
+  onDeleteStored?: () => void | Promise<void>;
   /** Pre-filled text (e.g. from the OS share sheet). Opens the Text tab. */
   initialText?: string | null;
   /** Pre-filled files (e.g. shared into the app). Opens the Files tab. */
@@ -79,7 +81,15 @@ const PASSPHRASE_WORDS = [
 ];
 
 /** The "send" flow: pick files/text -> create invite -> wait -> transfer. */
-export function SenderPanel({ state, onStart, onCancel, onReset, initialText, initialFiles }: Props) {
+export function SenderPanel({
+  state,
+  onStart,
+  onCancel,
+  onReset,
+  onDeleteStored,
+  initialText,
+  initialFiles,
+}: Props) {
   const [mode, setMode] = useState<Mode>(initialText ? "text" : "files");
   const [files, setFiles] = useState<File[]>(initialFiles ?? []);
   const [text, setText] = useState(initialText ?? "");
@@ -88,6 +98,7 @@ export function SenderPanel({ state, onStart, onCancel, onReset, initialText, in
   const [expirySeconds, setExpirySeconds] = useState(DEFAULT_EXPIRY_SECONDS);
   const [deliveryMode, setDeliveryMode] = useState<"live" | "store">("live");
   const [burnAfter, setBurnAfter] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [fileNote, setFileNote] = useState("");
 
   // When content is shared into the app after mount, drop it into the right tab.
@@ -223,11 +234,60 @@ export function SenderPanel({ state, onStart, onCancel, onReset, initialText, in
           </div>
           <div className="audit-panel__row">
             <strong>Stored mode</strong>
-            <span>{burnAfter ? "One-time retrieval is on." : "Auto-delete at expiry."}</span>
+            <span>
+              {burnAfter
+                ? "Burn after download is on. The copy is deleted once your recipient confirms they saved it, or at expiry."
+                : "Auto-delete at expiry."}
+            </span>
           </div>
         </div>
         <InviteLink url={state.inviteUrl} expiresAt={state.expiresAt ?? null} />
+        {onDeleteStored && (
+          <>
+            <button
+              className="btn btn--ghost btn--block u-mt-14"
+              onClick={async () => {
+                if (deleting) return;
+                setDeleting(true);
+                try {
+                  await onDeleteStored();
+                } finally {
+                  setDeleting(false);
+                }
+              }}
+              disabled={deleting}
+              aria-busy={deleting}
+            >
+              {deleting ? "Deleting…" : "Delete stored copy now"}
+            </button>
+            <p className="card__hint u-center u-mt-6">
+              Changed your mind or sent it to the wrong person? Delete it now. This
+              only works from this tab.
+            </p>
+          </>
+        )}
+        {state.error && (
+          <p className="error-text u-center" role="alert">
+            {state.error}
+          </p>
+        )}
         <button className="btn btn--ghost btn--block u-mt-14" onClick={resetLocal}>
+          Send something else
+        </button>
+      </div>
+    );
+  }
+
+  // ---- Store-and-forward: sender deleted the stored copy ----
+  if (phase === "deleted") {
+    return (
+      <div className="card">
+        <h2 className="card__title u-center">Stored copy deleted</h2>
+        <p className="card__hint u-center">
+          The encrypted copy was removed from the server. The link no longer
+          works.
+        </p>
+        <button className="btn btn--block u-mt-14" onClick={resetLocal}>
           Send something else
         </button>
       </div>
@@ -490,8 +550,9 @@ export function SenderPanel({ state, onStart, onCancel, onReset, initialText, in
                 checked={burnAfter}
                 onChange={(e) => setBurnAfter(e.target.checked)}
               />
-              Burn after download — delete the stored copy the moment your
-              recipient downloads it (one-time retrieval).
+              Burn after download: delete the stored copy once your recipient
+              confirms they saved it. Until then, anyone with the full link can
+              still download it.
             </label>
           )}
 

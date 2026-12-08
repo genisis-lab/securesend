@@ -4,9 +4,17 @@ import {
   downloadStored,
   downloadStoredToDisk,
   burnStored,
+  deleteStored,
 } from "../src/lib/store-transfer";
-import { blobToBytes } from "../src/lib/chunker";
-import { randomBytes } from "../src/lib/crypto";
+import { blobToBytes, buildChunkAAD, packFrame, FileMetadata } from "../src/lib/chunker";
+import {
+  bytesToBase64,
+  deriveStoredAesKey,
+  encryptChunk,
+  generateIV,
+  randomBytes,
+  sha256Base64Url,
+} from "../src/lib/crypto";
 
 /**
  * Store-and-forward round trip. We mock the Worker's /api/store endpoints with
@@ -23,10 +31,12 @@ interface Slot {
   expiresAt: number;
   uploaded: boolean;
   burn: boolean;
+  burnHash?: string;
 }
 
-function installFetchMock() {
+function installFetchMock(opts: { failComplete?: boolean } = {}) {
   const slots = new Map<string, Slot>();
+  const deleted: string[] = [];
   let counter = 0;
 
   const mock = vi.fn(async (input: any, init: any = {}) => {
@@ -36,6 +46,12 @@ function installFetchMock() {
     const path = url.replace(/^https?:\/\/[^/]+/, "").replace(/\?.*$/, "");
 
     if (path === "/api/store" && method === "POST") {
+      const query = new URL(url, "https://x").searchParams;
+      const burn = query.get("burn") === "1";
+      const burnHash = query.get("burnHash") ?? undefined;
+      // Mirrors the Worker: a burn slot must register its burn-token hash.
+      if (burn && !burnHash) return textRes("burnHash required", 400);
+      if (!query.get("size")) return textRes("size required", 400);
       const id = `store${counter++}aaaaaaaaaaaa`;
       const token = "tok" + id;
       slots.set(id, {
@@ -44,7 +60,8 @@ function installFetchMock() {
         size: 0,
         expiresAt: Date.now() + 86400000,
         uploaded: false,
-        burn: url.includes("burn=1"),
+        burn,
+        burnHash,
       });
       return jsonRes({ id, token, partSize: 10 * 1024 * 1024, ttlSeconds: 86400 }, 201);
     }
@@ -52,8 +69,23 @@ function installFetchMock() {
     const burnMatch = path.match(/^\/api\/store\/([^/]+)\/burn$/);
     if (burnMatch && method === "POST") {
       const slot = slots.get(burnMatch[1]);
-      if (slot && slot.burn) slots.delete(burnMatch[1]);
+      if (!slot) return textRes("Not found", 404);
+      const provided = init.headers?.["X-Burn-Token"];
+      if (!provided || (await sha256Base64Url(provided)) !== slot.burnHash) {
+        return textRes("Forbidden", 403);
+      }
+      if (slot.burn) slots.delete(burnMatch[1]);
       return jsonRes({ ok: true }, 200);
+    }
+
+    const deleteMatch = path.match(/^\/api\/store\/([^/]+)$/);
+    if (deleteMatch && method === "DELETE") {
+      const slot = slots.get(deleteMatch[1]);
+      if (!slot) return textRes("Not found", 404);
+      if (init.headers?.["X-Token"] !== slot.token) return textRes("Forbidden", 403);
+      slots.delete(deleteMatch[1]);
+      deleted.push(deleteMatch[1]);
+      return new Response(null, { status: 204 }) as any;
     }
 
     const partMatch = path.match(/^\/api\/store\/([^/]+)\/parts\/(\d+)$/);
@@ -70,6 +102,7 @@ function installFetchMock() {
 
     const completeMatch = path.match(/^\/api\/store\/([^/]+)\/complete$/);
     if (completeMatch && method === "POST") {
+      if (opts.failComplete) return textRes("Boom", 500);
       const slot = slots.get(completeMatch[1]);
       if (!slot) return textRes("Not found", 404);
       if (init.headers?.["X-Token"] !== slot.token) return textRes("Forbidden", 403);
@@ -143,7 +176,7 @@ function installFetchMock() {
   });
 
   vi.stubGlobal("fetch", mock);
-  return slots;
+  return Object.assign(slots, { deleted });
 }
 
 function jsonRes(obj: unknown, status: number) {
@@ -303,8 +336,147 @@ describe("store-and-forward round trip", () => {
     expect(await blobToBytes(again.items[0].blob!)).toEqual(data);
     expect(slots.has(id)).toBe(true);
 
+    // A burn with the wrong link secret is refused by the server.
+    await burnStored(id, "someone-else");
+    expect(slots.has(id)).toBe(true);
+
     // Now the recipient confirms the save -> burn fires -> slot is gone.
-    await burnStored(id);
+    await burnStored(id, "burn-secret");
+    expect(slots.has(id)).toBe(false);
+  });
+
+  it("registers a burn-token hash when creating a burn slot", async () => {
+    const slots = installFetchMock();
+    const { id } = await uploadStored({
+      files: [new File([randomBytes(100) as BlobPart], "a.bin")],
+      linkSecret: "hash-secret",
+      salt: randomBytes(16),
+      burn: true,
+      onProgress: () => {},
+    });
+    expect(slots.get(id)?.burnHash).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    // The link secret itself never reaches the server.
+    const calls = (fetch as any).mock.calls.map((c: any[]) => String(c[0]));
+    expect(calls.join(" ")).not.toContain("hash-secret");
+  });
+
+  it("rejects a stored transfer whose chunks were reordered", async () => {
+    const slots = installFetchMock();
+    const chunk = 64 * 1024;
+    const data = new Uint8Array(chunk * 3).map((_, i) => (i * 31) & 0xff);
+    const { id } = await uploadStored({
+      files: [new File([data as BlobPart], "three-chunks.bin")],
+      linkSecret: "order-secret",
+      salt: randomBytes(16),
+      onProgress: () => {},
+    });
+
+    // Swap the first two (equal-size) frames, as a malicious server could.
+    const slot = slots.get(id)!;
+    const frame = chunk + 12 + 4 + 16;
+    const body = slot.body!;
+    const swapped = new Uint8Array(body);
+    swapped.set(body.subarray(frame, 2 * frame), 0);
+    swapped.set(body.subarray(0, frame), frame);
+    slot.body = swapped;
+
+    await expect(
+      downloadStored({ id, linkSecret: "order-secret", onProgress: () => {} }),
+    ).rejects.toThrow(/out of order/);
+
+    // The streaming-to-disk path checks the same thing.
+    (window as any).showSaveFilePicker = async () => ({
+      createWritable: async () => ({
+        write: async () => {},
+        close: async () => {},
+        abort: async () => {},
+      }),
+    });
+    try {
+      await expect(
+        downloadStoredToDisk({ id, linkSecret: "order-secret", onProgress: () => {} }),
+      ).rejects.toThrow(/out of order/);
+    } finally {
+      delete (window as any).showSaveFilePicker;
+    }
+  });
+
+  it("still decrypts transfers stored in the v1 format", async () => {
+    const slots = installFetchMock();
+    const linkSecret = "legacy-secret";
+    const salt = randomBytes(16);
+    const data = randomBytes(1000);
+    const key = await deriveStoredAesKey(linkSecret, salt, undefined, 1);
+    const meta: FileMetadata = {
+      name: "old.bin",
+      size: data.length,
+      mime: "application/octet-stream",
+      chunkSize: 64 * 1024,
+      totalChunks: 1,
+      transferId: "legacyTransferId",
+    };
+    const iv = generateIV();
+    const ct = await encryptChunk(key, iv, data, buildChunkAAD(meta, 0, 1));
+    const frame = packFrame(iv, 0, ct);
+    const manifest = {
+      version: 1,
+      files: [{ ...meta, byteOffset: 0, byteLength: frame.length }],
+    };
+    const mIv = generateIV();
+    const mCt = await encryptChunk(
+      key,
+      mIv,
+      new TextEncoder().encode(JSON.stringify(manifest)),
+      new TextEncoder().encode("securesend/store/manifest"),
+    );
+    const env = new Uint8Array(salt.length + mIv.length + mCt.length);
+    env.set(salt, 0);
+    env.set(mIv, salt.length);
+    env.set(mCt, salt.length + mIv.length);
+    slots.set("legacyslotaaaaaaaaaaa", {
+      token: "t",
+      parts: new Map(),
+      body: frame,
+      manifest: bytesToBase64(env),
+      size: frame.length,
+      expiresAt: Date.now() + 60_000,
+      uploaded: true,
+      burn: false,
+    });
+
+    const { items } = await downloadStored({
+      id: "legacyslotaaaaaaaaaaa",
+      linkSecret,
+      onProgress: () => {},
+    });
+    expect(await blobToBytes(items[0].blob!)).toEqual(data);
+  });
+
+  it("deletes the unfinished slot when an upload fails", async () => {
+    const slots = installFetchMock({ failComplete: true });
+    await expect(
+      uploadStored({
+        files: [new File([randomBytes(500) as BlobPart], "fail.bin")],
+        linkSecret: "s",
+        salt: randomBytes(16),
+        onProgress: () => {},
+      }),
+    ).rejects.toThrow();
+    expect(slots.deleted).toHaveLength(1);
+    expect(slots.size).toBe(0);
+  });
+
+  it("lets the sender delete a stored transfer with the owner token", async () => {
+    const slots = installFetchMock();
+    const { id, token } = await uploadStored({
+      files: [new File([randomBytes(100) as BlobPart], "x.bin")],
+      linkSecret: "s",
+      salt: randomBytes(16),
+      onProgress: () => {},
+    });
+    await expect(deleteStored(id, "wrong")).rejects.toThrow();
+    expect(slots.has(id)).toBe(true);
+    await deleteStored(id, token);
     expect(slots.has(id)).toBe(false);
   });
 

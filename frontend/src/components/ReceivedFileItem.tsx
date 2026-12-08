@@ -75,29 +75,28 @@ function ReceivedFileBody({
     };
   }, [previewUrl]);
 
-  // Load text body for inline preview. Showing the text inline IS delivery for
-  // a snippet (the recipient can read/copy it), so confirm the save once shown.
+  // Load text body for inline preview. Rendering alone never confirms a save:
+  // only a deliberate action (copy, save, Done) does, so an automated visitor
+  // can't trigger burn-after-download.
   useEffect(() => {
     if (isText) {
       blob
         .text()
-        .then((t) => {
-          setTextBody(t);
-          onSaved?.();
-        })
+        .then((t) => setTextBody(t))
         .catch(() => setTextBody(null));
     }
-  }, [isText, blob, onSaved]);
+  }, [isText, blob]);
 
   // Auto-download non-media items on arrival (single-item transfers only).
+  // This doesn't confirm the save: the download can fail silently (in-app
+  // browsers), so the recipient still confirms with Save or Done.
   const [autoSaved, setAutoSaved] = useState(false);
   useEffect(() => {
     if (autoSave && !autoSaved && !image && !video && !isText) {
       downloadBlob(blob, meta.name);
       setAutoSaved(true);
-      onSaved?.();
     }
-  }, [autoSave, autoSaved, image, video, isText, blob, meta.name, onSaved]);
+  }, [autoSave, autoSaved, image, video, isText, blob, meta.name]);
 
   const handleShare = async () => {
     setSaveHint(null);
@@ -123,6 +122,7 @@ function ReceivedFileBody({
     try {
       await navigator.clipboard.writeText(textBody);
       setSaveHint("Copied to clipboard.");
+      onSaved?.();
     } catch {
       setSaveHint("Couldn't copy — select the text manually.");
     }
@@ -145,7 +145,6 @@ function ReceivedFileBody({
           className="received__preview"
           src={previewUrl}
           alt={meta.name}
-          onLoad={() => onSaved?.()}
         />
       )}
 

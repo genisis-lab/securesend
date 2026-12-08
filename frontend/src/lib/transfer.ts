@@ -21,7 +21,9 @@
  *
  * Either side may send `abort { reason }`.
  *
- * Only encrypted frames cross the wire. The AES key lives only in memory and is
+ * Control messages are encrypted and sequenced under the session key by the
+ * WebRtcManager (see control-channel.ts) before they reach the DataChannel,
+ * and file chunks are AES-GCM frames, so only encrypted data crosses the wire. The AES key lives only in memory and is
  * wiped when the transfer ends.
  */
 
@@ -73,6 +75,9 @@ const BUFFER_LOW_WATER = 1 * 1024 * 1024; // 1 MiB
 // Bound the receiver's decrypt/write queue, not just the sender's network queue.
 const RECEIVE_WINDOW_BYTES = 1024 * 1024;
 const CHECKPOINT_TIMEOUT_MS = 120_000;
+/** Give up waiting for the send buffer to drain after this long. */
+const DRAIN_TIMEOUT_MS = 120_000;
+const CHANNEL_CLOSED = "The connection closed while sending. Check the receiving device and try again.";
 
 type ControlMessage =
   | { kind: "manifest"; totalItems: number; totalBytes: number; files?: ItemInfo[] }
@@ -178,6 +183,8 @@ export class FileSender {
   private checkpointBytes = 0;
   private checkpointResolve: (() => void) | null = null;
   private checkpointReject: ((error: Error) => void) | null = null;
+  /** Wakes any pending buffer wait when the transfer is aborted. */
+  private abortWaiters = new Set<() => void>();
 
   constructor(opts: {
     rtc: WebRtcManager;
@@ -208,7 +215,7 @@ export class FileSender {
       //    to open a save-file picker first). Older receivers don't send
       //    `receiver-ready`; time out safely rather than flooding a waiting receiver.
       const ready = this.waitForReceiverReady();
-      this.rtc.sendControl({
+      await this.control({
         kind: "manifest",
         totalItems: this.files.length,
         totalBytes: this.totalBytes,
@@ -232,7 +239,7 @@ export class FileSender {
       await this.waitForDrain();
       if (this.aborted) return;
       const ack = this.waitForAck();
-      this.rtc.sendControl({ kind: "complete-all" } satisfies ControlMessage);
+      await this.control({ kind: "complete-all" } satisfies ControlMessage);
       await ack;
       this.onDone();
     } catch (err) {
@@ -250,7 +257,7 @@ export class FileSender {
       transferId: randomId(),
     };
 
-    this.rtc.sendControl({ kind: "metadata", meta } satisfies ControlMessage);
+    await this.control({ kind: "metadata", meta } satisfies ControlMessage);
 
     for await (const { index: chunkIndex, data } of readFileChunks(
       file,
@@ -278,7 +285,12 @@ export class FileSender {
 
     await this.waitForReceiverCheckpoint();
     await this.waitForDrain();
-    this.rtc.sendControl({ kind: "file-complete" } satisfies ControlMessage);
+    await this.control({ kind: "file-complete" } satisfies ControlMessage);
+  }
+
+  /** Send a control message (encrypted + sequenced by the WebRtcManager). */
+  private control(message: ControlMessage): Promise<void> {
+    return Promise.resolve(this.rtc.sendControl(message));
   }
 
   /** Feed an inbound control message (ack/nack) from the receiver. */
@@ -311,7 +323,8 @@ export class FileSender {
   abort(reason?: string): void {
     if (this.aborted) return;
     this.aborted = true;
-    this.rtc.sendControl({ kind: "abort", reason } satisfies ControlMessage);
+    this.control({ kind: "abort", reason } satisfies ControlMessage).catch(() => undefined);
+    for (const wake of this.abortWaiters) wake();
     this.checkpointReject?.(new Error(reason || "Transfer cancelled"));
     // Unblock any pending ack/ready wait so send() can settle.
     this.readyResolve?.();
@@ -370,29 +383,44 @@ export class FileSender {
         resolve();
       };
       this.checkpointReject = (error) => { clear(); reject(error); };
-      this.rtc.sendControl({ kind: "checkpoint", bytes: this.checkpointBytes } satisfies ControlMessage);
+      this.control({ kind: "checkpoint", bytes: this.checkpointBytes } satisfies ControlMessage)
+        .catch((error: unknown) => this.checkpointReject?.(error instanceof Error ? error : new Error(String(error))));
     });
   }
 
   private waitForBuffer(): Promise<void> {
-    if (this.rtc.bufferedAmount < BUFFER_HIGH_WATER) return Promise.resolve();
-    return new Promise((resolve) => {
+    if (this.aborted || this.rtc.bufferedAmount < BUFFER_HIGH_WATER) return Promise.resolve();
+    return new Promise((resolve, reject) => {
       const channel = this.rtc.dataChannel;
       if (!channel) return resolve();
+      if (channel.readyState !== "open") return reject(new Error(CHANNEL_CLOSED));
       this.rtc.setBufferedAmountLowThreshold(BUFFER_LOW_WATER);
-      const onLow = () => {
+      const cleanup = () => {
         channel.removeEventListener("bufferedamountlow", onLow);
-        resolve();
+        channel.removeEventListener("close", onClose);
+        this.abortWaiters.delete(onAbort);
       };
+      const onLow = () => { cleanup(); resolve(); };
+      // Without this, a channel that closes mid-send leaves the sender
+      // waiting forever for a bufferedamountlow event that never comes.
+      const onClose = () => { cleanup(); reject(new Error(CHANNEL_CLOSED)); };
+      const onAbort = () => { cleanup(); resolve(); };
       channel.addEventListener("bufferedamountlow", onLow);
+      channel.addEventListener("close", onClose);
+      this.abortWaiters.add(onAbort);
     });
   }
 
   private waitForDrain(): Promise<void> {
-    return new Promise((resolve) => {
+    const started = Date.now();
+    return new Promise((resolve, reject) => {
       const check = () => {
-        if (this.aborted || this.rtc.bufferedAmount === 0) resolve();
-        else setTimeout(check, 50);
+        if (this.aborted || this.rtc.bufferedAmount === 0) return resolve();
+        // bufferedAmount doesn't reset when a channel closes, so stop polling.
+        const channel = this.rtc.dataChannel;
+        if (channel && channel.readyState !== "open") return reject(new Error(CHANNEL_CLOSED));
+        if (Date.now() - started > DRAIN_TIMEOUT_MS) return reject(new Error(CHANNEL_CLOSED));
+        setTimeout(check, 50);
       };
       check();
     });
@@ -502,7 +530,7 @@ export class FileReceiver {
   private fail(reason: string): void {
     if (this.failed || this.done) return;
     this.failed = true;
-    this.rtc.sendControl({ kind: "nack", reason } satisfies ControlMessage);
+    this.control({ kind: "nack", reason } satisfies ControlMessage).catch(() => undefined);
     void this.abortSink();
     this.onError(reason);
   }
@@ -543,7 +571,7 @@ export class FileReceiver {
       case "checkpoint":
         if (msg.bytes !== this.bytes) throw new Error("Receiver byte count mismatch");
         // This control runs in the same serial queue AFTER decryption/disk writes.
-        this.rtc.sendControl({ kind: "checkpoint-ack", bytes: this.bytes } satisfies ControlMessage);
+        await this.control({ kind: "checkpoint-ack", bytes: this.bytes } satisfies ControlMessage);
         break;
       case "checkpoint-ack":
       case "receiver-ready":
@@ -564,7 +592,12 @@ export class FileReceiver {
       if (this.failed) { await this.abortSink(); return; }
     }
     // Storage errors must fail before sending, not fall back to unsafe RAM buffering.
-    this.rtc.sendControl({ kind: "receiver-ready", flowControl: true } satisfies ControlMessage);
+    await this.control({ kind: "receiver-ready", flowControl: true } satisfies ControlMessage);
+  }
+
+  /** Send a control message (encrypted + sequenced by the WebRtcManager). */
+  private control(message: ControlMessage): Promise<void> {
+    return Promise.resolve(this.rtc.sendControl(message));
   }
 
   private async handleFrame(frame: Uint8Array): Promise<void> {
@@ -652,7 +685,7 @@ export class FileReceiver {
       );
     }
     this.done = true;
-    this.rtc.sendControl({ kind: "ack" } satisfies ControlMessage);
+    await this.control({ kind: "ack" } satisfies ControlMessage);
     this.onComplete(this.completedItems);
   }
 

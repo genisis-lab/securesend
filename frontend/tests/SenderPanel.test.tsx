@@ -141,4 +141,56 @@ describe("<SenderPanel>", () => {
     );
     expect(scrollTo).toHaveBeenCalledWith({ top: 0, left: 0, behavior: "smooth" });
   });
+
+  it("lets the sender delete a stored copy from the share screen", async () => {
+    const onDeleteStored = vi.fn(async () => {});
+    const state = {
+      phase: "stored",
+      role: "initiator",
+      roomId: null,
+      inviteUrl: "https://example.test/#/s/abc/k/def",
+      fingerprint: null,
+      progress: null,
+      error: null,
+      receivedFiles: [],
+      requiresPassphrase: false,
+      expiresAt: Date.now() + 60_000,
+      reconnecting: false,
+      recoveringConnection: false,
+      delivered: false,
+      itemCount: 1,
+      connectionType: null,
+      transferMode: "store",
+      canStreamToDisk: false,
+      savedToDisk: false,
+      burnPending: false,
+    } as const;
+    render(
+      <SenderPanel
+        state={state as any}
+        onStart={() => {}}
+        onCancel={() => {}}
+        onReset={() => {}}
+        onDeleteStored={onDeleteStored}
+      />,
+    );
+    const del = [...container.querySelectorAll("button")].find((button) =>
+      button.textContent?.includes("Delete stored copy now"),
+    );
+    await act(async () => {
+      del?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(onDeleteStored).toHaveBeenCalledTimes(1);
+
+    render(
+      <SenderPanel
+        state={{ ...state, phase: "deleted", inviteUrl: null } as any}
+        onStart={() => {}}
+        onCancel={() => {}}
+        onReset={() => {}}
+        onDeleteStored={onDeleteStored}
+      />,
+    );
+    expect(container.textContent).toContain("Stored copy deleted");
+  });
 });
