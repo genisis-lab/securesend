@@ -94,7 +94,7 @@ The server never sees: plaintext files, plaintext filenames/metadata, private ke
 - 🛡️ **Rate limiting and byte budgets** — separate per-IP budgets for room creation and stored uploads protect availability and R2 cost.
 - 🔐 **Origin-locked signaling** — WebSocket upgrades enforce `ALLOWED_ORIGINS` directly.
 - 🚫 **Max 2 peers per room**; third connections are rejected.
-- 🔁 **Reconnect grace window** for quick refresh/rejoin.
+- 🔁 **Rejoin after a refresh** — a peer that drops can reconnect to its room while the invite is still valid.
 - 📈 Live **progress, speed, ETA**, and a mutual **safety code** for out-of-band MITM verification.
 - 📲 **Installable PWA** with service worker, app shell caching, install prompt, and iOS “Add to Home Screen” guidance. File data is never cached by the app shell.
 - 🔗 **Paste-a-link receiving** — recipients can paste an invite link into the app instead of opening it directly.
@@ -126,10 +126,11 @@ The full live-mode flow is documented inline in [`frontend/src/lib/crypto.ts`](f
 2. Peers exchange only public keys through signaling.
 3. Each peer runs `ECDH(ourPrivate, peerPublic)` to compute the same shared secret.
 4. The shared secret is run through **HKDF-SHA-256** with a public transfer salt to derive an **AES-256-GCM** key.
-5. If a passphrase is set, it is run through **PBKDF2-SHA-256** and folded into key derivation. The passphrase is never transmitted.
+5. If a passphrase is set, it is run through **PBKDF2-SHA-256 (600,000 iterations)** and folded into key derivation. The passphrase is never transmitted.
 6. Files are encrypted chunk-by-chunk. Each chunk gets a fresh random 12-byte IV.
-7. Per-chunk **AAD** authenticates `transferId | chunkIndex | totalChunks | size | mime | name`, so tampering with order or metadata makes decryption fail.
-8. Only encrypted frames cross the network.
+7. Per-chunk **AAD** authenticates `transferId`, `chunkIndex`, `totalChunks`, `size`, `mime`, and `name`, each length-prefixed so no two different values encode the same way. Tampering with order or metadata makes decryption fail.
+8. Control messages (the manifest, file names and sizes, acks, cancel) are encrypted under the same key, with a per-direction sequence number in the AAD, so they can't be read, forged, replayed, or reordered.
+9. Only encrypted frames and encrypted control messages cross the network. Both peers announce a protocol version and refuse to start on a mismatch.
 
 **The invite link contains the room/storage ID and a high-entropy link secret in the URL fragment** (`#/r/<roomId>/k/<linkSecret>` or the stored-transfer equivalent). Browsers never transmit fragments to servers, so the backend does not receive the link secret.
 
@@ -137,13 +138,15 @@ The full live-mode flow is documented inline in [`frontend/src/lib/crypto.ts`](f
 
 Store mode does not rely on ECDH because the recipient may be offline when the sender uploads. Instead, the stored-transfer AES key is derived from the invite link secret, a random salt, and optional passphrase. R2 receives only ciphertext and an encrypted manifest.
 
+On download, every frame must carry the chunk index the encrypted manifest expects at that position, so a storage server can't reorder chunks undetected. Burn-after-download requests carry a token derived from the link secret; the Worker stores only its SHA-256 hash, so only someone with the full link can burn a transfer. Transfers stored in the older format 1 are still readable.
+
 ### Defeating a signaling-relay MITM
 
 A naive relay-only ECDH design is vulnerable to key substitution by a malicious signaling relay. SecureSend folds the **link secret** into HKDF input alongside the ECDH shared secret:
 
 ```
 IKM = ECDH(ourPriv, peerPub)  ‖  linkSecret  ‖  PBKDF2(passphrase)?
-key = HKDF-SHA256(IKM, salt, "securesend/v1/aes-256-gcm") -> AES-256-GCM
+key = HKDF-SHA256(IKM, salt, "securesend/v2/live/aes-256-gcm") -> AES-256-GCM
 ```
 
 The relay never observes the URL fragment, so it cannot reconstruct the IKM. A substituted-key MITM derives a different key and authenticated AES-GCM decryption fails.
@@ -167,6 +170,7 @@ Both peers also display a matching **safety code**: a SHA-256 fingerprint over b
 securesend/
 ├── package.json                 # npm workspaces root (frontend + backend)
 ├── .env.example                 # env template (no secrets — only URLs)
+├── .github/workflows/ci.yml     # lint, typecheck, and tests on every push/PR
 ├── README.md
 │
 ├── backend/                     # Cloudflare Worker backend
@@ -175,7 +179,7 @@ securesend/
 │   └── src/
 │       ├── index.ts             # Worker entry: rooms, WS upgrade, ICE, store API
 │       ├── room.ts              # SignalingRoom Durable Object
-│       ├── rate-limit.ts        # per-IP token/byte budgets
+│       ├── rate-limiter.ts      # per-IP token/byte budgets (Durable Object)
 │       ├── storage.ts           # R2 store-and-forward API + Range support
 │       └── protocol.ts          # shared signaling message shapes
 │
@@ -195,7 +199,8 @@ securesend/
             ├── transfer.ts      # live transfer orchestration
             ├── store-transfer.ts# encrypted R2 upload/download/resume
             ├── download.ts      # share sheet, file downloads, ZIP bundle
-            ├── zip.ts           # tiny dependency-free ZIP writer
+            ├── deframer.ts      # carve encrypted frames out of a byte stream
+            ├── control-channel.ts # encrypted, sequenced live control messages
             ├── file-sink.ts     # streaming-to-disk support
             ├── signaling.ts     # WebSocket signaling client
             ├── webrtc.ts        # RTCPeerConnection + DataChannel manager
@@ -208,7 +213,7 @@ securesend/
 
 ## Prerequisites
 
-- **Node.js ≥ 18**
+- **Node.js ≥ 22.13** (Vite 8 and ESLint 10 need it)
 - **npm** (uses npm workspaces)
 - A **Cloudflare account** for deployment
 - `wrangler` is installed locally as a dev dependency (no global install required)
@@ -307,6 +312,12 @@ npx wrangler login
 # Create the R2 bucket once if using Send for later
 npx wrangler r2 bucket create securesend-blobs
 
+# Backstop lifecycle rule: delete anything older than 3 days and abort
+# multipart uploads left unfinished for a day (the Worker's sweep normally
+# removes expired transfers first)
+npx wrangler r2 bucket lifecycle add securesend-blobs securesend-expiry \
+  --expire-days 3 --abort-multipart-days 1 -y
+
 # Deploy Worker + Durable Objects + R2 binding
 npm run deploy        # runs `wrangler deploy`
 ```
@@ -319,9 +330,10 @@ Wrangler prints a URL like `https://securesend-signal.<your-subdomain>.workers.d
 [vars]
 ALLOWED_ORIGINS = "https://<your-app>.pages.dev"   # comma-separated if multiple
 ROOM_TTL_SECONDS = "600"
-RECONNECT_GRACE_SECONDS = "15"
 STORE_TTL_SECONDS = "86400"
 ```
+
+If `ALLOWED_ORIGINS` is missing, the Worker refuses every browser origin instead of crashing. Use `"*"` only for local development.
 
 Re-run `npm run deploy` after changing Worker vars.
 
@@ -374,11 +386,10 @@ All frontend config is via Vite env vars. **These are not secrets.**
 | `VITE_SIGNAL_URL` | frontend | `ws://localhost:8787` | WebSocket base URL of the Worker backend |
 | `VITE_APP_BASE_URL` | frontend | `location.origin` | Base used to build invite links |
 | `VITE_ICE_SERVERS` | frontend | Google STUN | Comma-separated STUN/TURN fallback servers |
-| `ALLOWED_ORIGINS` | backend (`wrangler.toml`) | `*` | Allowed CORS / WebSocket origins; set to your Pages origin in prod |
+| `ALLOWED_ORIGINS` | backend (`wrangler.toml`) | unset (refuses all browser origins) | Comma-separated CORS / WebSocket origins; set to your Pages origin in prod, `*` for local dev only |
 | `ROOM_TTL_SECONDS` | backend | `600` | Default/fallback invite lifetime |
-| `RECONNECT_GRACE_SECONDS` | backend | `15` | Window to reclaim a live role after refresh |
 | `STORE_TTL_SECONDS` | backend | `86400` | Stored ciphertext expiry in seconds |
-| `STORE_BYTE_CAP` | backend | `21474836480` | Per-IP stored-byte cap (20 GiB per day by default; checked before upload and enforced at completion) |
+| `STORE_BYTE_CAP` | backend | `21474836480` | Per-IP stored-byte cap (20 GiB per day by default). The declared size is reserved when an upload starts; the unused part is refunded on completion or when an unfinished upload is deleted |
 | `STORE_BYTE_WINDOW_MS` | backend | `86400000` | Optional per-IP stored-byte window |
 | `TURN_TOKEN_ID` / `TURN_API_TOKEN` | backend secrets | unset | Cloudflare Calls TURN credentials |
 | `TURN_URLS` / `TURN_USERNAME` / `TURN_CREDENTIAL` | backend secrets | unset | Static TURN fallback credentials |
@@ -392,15 +403,16 @@ All frontend config is via Vite env vars. **These are not secrets.**
 - **No private keys on the server.** Live ECDH private keys are non-extractable and stay in the browser.
 - **Invite links are secrets.** They carry the room/storage ID and a 32-byte link secret in the URL fragment. Anyone with the full unexpired link can attempt to receive the transfer.
 - **Passphrases are optional defense-in-depth.** They are never transmitted and are folded into key derivation.
-- **Authenticated chunks.** Filename, MIME, size, total chunks, and chunk index are bound into AES-GCM AAD.
+- **Authenticated chunks.** Filename, MIME, size, total chunks, and chunk index are bound into AES-GCM AAD, and live control messages are encrypted and sequenced.
 - **Fresh random IVs** are generated per encrypted chunk.
-- **Burn-after-download is delayed until confirmed save.** For stored one-time transfers, SecureSend waits until the recipient confirms a save before deleting the R2 copy.
+- **Burn-after-download is best effort, not a hard one-time guarantee.** The R2 copy is deleted when the recipient confirms a save (a Save/Share action or Done). Until then, anyone with the full link can download it, and if the recipient never confirms, it stays until expiry. Opening the link never starts a download by itself, so link scanners and previewers can't consume it.
+- **Senders can delete early.** The share screen has a "Delete stored copy now" button, and failed or cancelled uploads delete their partial copy. Expired copies are removed by a scheduled sweep, with an R2 lifecycle rule as a backstop.
 - **HTTPS required.** Web Crypto, WebRTC, service workers, and secure clipboard/share flows require a secure context outside localhost.
 - **No sensitive production logging.** Keys, filenames, and file metadata are not logged in production.
 - **Best-effort memory hygiene.** Plaintext chunk buffers are zeroed where practical, but JavaScript/GC cannot guarantee full erasure.
 - **Tight CSP and headers.** The app avoids inline scripts/styles and ships Cloudflare Pages security headers.
-- **Abuse controls.** Room creation and store uploads have separate per-IP rate limits; stored bytes also have an optional rolling byte budget.
-- **Origin enforcement on WebSocket upgrades.** The backend checks the `Origin` header against `ALLOWED_ORIGINS` because CORS alone does not protect WebSocket handshakes.
+- **Abuse controls.** Room creation and store uploads have separate per-IP rate limits (IPv6 clients are grouped by /64); stored bytes also have a rolling byte budget. TURN credentials are only issued for a room that exists and has both peers connected.
+- **Origin enforcement on WebSocket upgrades.** The backend checks the `Origin` header against `ALLOWED_ORIGINS` because CORS alone does not protect WebSocket handshakes. This only stops other websites running in a browser; non-browser clients can send any `Origin`, which is why the rate limits exist.
 
 ---
 
@@ -434,7 +446,7 @@ All frontend config is via Vite env vars. **These are not secrets.**
 - File sizes use decimal KB/MB/GB to match phone file information.
 - **Download all ZIP** also builds the ZIP in memory from already-decrypted files; use individual streaming saves for very large single files.
 - Some symmetric-NAT networks require TURN.
-- Stored transfers remain available until expiry unless burn-after-download is enabled and the recipient confirms a save.
+- Stored transfers remain available until expiry unless the sender deletes them, or burn-after-download is enabled and the recipient confirms a save.
 
 ---
 

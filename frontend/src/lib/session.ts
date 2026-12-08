@@ -760,7 +760,7 @@ export class TransferSession {
     if (!resolve || !info) return;
     this.liveSinkResolve = null;
     this.liveSinkInfo = null;
-    let sink: FileSink | null = null;
+    let sink: FileSink | null;
     try {
       sink = await createFileSink(info.name, info.mime, true);
     } catch {
