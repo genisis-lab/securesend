@@ -5,7 +5,9 @@ import {
   bytesToBase64,
   bytesToBase64Url,
   decryptChunk,
+  deriveBurnToken,
   deriveSharedAesKey,
+  deriveStoredAesKey,
   encryptChunk,
   exportPublicKey,
   generateEcdhKeyPair,
@@ -14,7 +16,9 @@ import {
   IV_LENGTH,
   publicKeyFingerprint,
   pairFingerprint,
+  PBKDF2_ITERATIONS,
   randomBytes,
+  sha256Base64Url,
   wipe,
 } from "../src/lib/crypto";
 
@@ -302,5 +306,32 @@ describe("fingerprint + wipe", () => {
     const a = randomBytes(16);
     wipe(a, undefined, null);
     expect(Array.from(a).every((b) => b === 0)).toBe(true);
+  });
+});
+
+describe("stored-transfer keys and burn tokens", () => {
+  it("stretches passphrases with the OWASP-recommended PBKDF2 work factor", () => {
+    expect(PBKDF2_ITERATIONS).toBeGreaterThanOrEqual(600_000);
+  });
+
+  it("v1 and v2 stored keys differ for the same link secret", async () => {
+    const salt = randomBytes(16);
+    const iv = generateIV();
+    const data = randomBytes(32);
+    const v2 = await deriveStoredAesKey("secret", salt);
+    const v1 = await deriveStoredAesKey("secret", salt, undefined, 1);
+    const ct = await encryptChunk(v2, iv, data, new Uint8Array());
+    await expect(decryptChunk(v1, iv, ct, new Uint8Array())).rejects.toThrow();
+    expect(await decryptChunk(v2, iv, ct, new Uint8Array())).toEqual(data);
+  });
+
+  it("derives a stable, link-specific burn token the server only sees hashed", async () => {
+    const a = await deriveBurnToken("link-secret-a");
+    expect(a).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(await deriveBurnToken("link-secret-a")).toBe(a);
+    expect(await deriveBurnToken("link-secret-b")).not.toBe(a);
+    const hash = await sha256Base64Url(a);
+    expect(hash).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(hash).not.toBe(a);
   });
 });

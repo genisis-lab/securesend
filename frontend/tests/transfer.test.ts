@@ -231,6 +231,38 @@ describe("large live transfer backpressure", () => {
 });
 
 describe("live completion safety", () => {
+  it("fails instead of hanging when the channel closes while the send buffer is full", async () => {
+    const { aKey } = await sharedKeys();
+    const channel = Object.assign(new EventTarget(), { readyState: "open" });
+    const sendBytes = vi.fn();
+    const onError = vi.fn();
+    const onDone = vi.fn();
+    const sender = new FileSender({
+      key: aKey,
+      files: [new File([randomBytes(1024) as BlobPart], "a.bin")],
+      chunkSize: 256,
+      rtc: {
+        sendControl: () => {},
+        sendBytes,
+        bufferedAmount: 64 * 1024 * 1024,
+        dataChannel: channel,
+        setBufferedAmountLowThreshold: () => {},
+      } as any,
+      onProgress: () => {},
+      onDone,
+      onError,
+    });
+    const task = sender.send();
+    sender.handleControl({ kind: "receiver-ready" });
+    // Let the sender reach the full-buffer wait, then close the channel.
+    await new Promise((r) => setTimeout(r, 20));
+    channel.readyState = "closed";
+    channel.dispatchEvent(new Event("close"));
+    await task;
+    expect(onDone).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledWith(expect.stringMatching(/connection closed/));
+  });
+
   it("does not send file data when the receiver never becomes ready", async () => {
     vi.useFakeTimers();
     try {

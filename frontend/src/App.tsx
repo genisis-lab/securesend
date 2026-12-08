@@ -49,7 +49,7 @@ function readRoute(): Route {
 
 export function App() {
   const [route, setRoute] = useState<Route>(readRoute);
-  const { state, startSend, startReceive, startStoreReceive, downloadToDisk, chooseLiveSaveLocation, skipLiveSaveLocation, confirmSaved, cancel, reset } =
+  const { state, startSend, startReceive, startStoreReceive, downloadToDisk, chooseLiveSaveLocation, skipLiveSaveLocation, confirmSaved, deleteStoredTransfer, cancel, reset } =
     useTransferSession();
 
   const sw = useServiceWorker();
@@ -194,6 +194,7 @@ export function App() {
                 onStart={startSend}
                 onCancel={cancel}
                 onReset={goHome}
+                onDeleteStored={deleteStoredTransfer}
                 initialText={sharedText}
                 initialFiles={sharedFiles}
               />

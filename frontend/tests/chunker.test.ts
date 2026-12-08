@@ -52,6 +52,18 @@ describe("AAD construction", () => {
     const b = buildChunkAAD({ ...META, name: "other.pdf" }, 0);
     expect(a).not.toEqual(b);
   });
+
+  it("v2 keeps fields apart that the v1 ':'-joined form could not", () => {
+    const a = { ...META, mime: "text/plain", name: "x:y.txt" };
+    const b = { ...META, mime: "text/plain:x", name: "y.txt" };
+    // v1 joined fields with ":", so these two collided.
+    expect(buildChunkAAD(a, 0, 1)).toEqual(buildChunkAAD(b, 0, 1));
+    expect(buildChunkAAD(a, 0)).not.toEqual(buildChunkAAD(b, 0));
+  });
+
+  it("v2 and v1 AADs never match", () => {
+    expect(buildChunkAAD(META, 0, 2)).not.toEqual(buildChunkAAD(META, 0, 1));
+  });
 });
 
 describe("frame pack/unpack", () => {

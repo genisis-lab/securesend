@@ -53,24 +53,53 @@ export function chunkCount(size: number, chunkSize: number): number {
 /**
  * Build the Additional Authenticated Data (AAD) for a chunk.
  *
- * AAD = UTF8( transferId | ":" | chunkIndex | ":" | totalChunks | ":" |
- *             size | ":" | mime | ":" | name )
+ * Version 2 (current) encodes each field with a 4-byte big-endian length
+ * prefix after a fixed label:
+ *
+ *   "securesend/v2/chunk" ‖ for each of [transferId, chunkIndex, totalChunks,
+ *   size, mime, name]: u32be(len) ‖ UTF-8 bytes
+ *
+ * Length prefixes make the encoding unambiguous: with a plain separator, a
+ * MIME type or filename containing ":" could shift bytes between fields
+ * without changing the AAD. Version 1 (the old ":"-joined string) is kept
+ * only to open stored transfers created before v2.
  *
  * Because AES-GCM verifies AAD on decrypt, any tampering with the chunk index
  * or with the bound metadata causes decryption to throw. This authenticates
  * filename, size, MIME type, and chunk ordering.
  */
-export function buildChunkAAD(meta: FileMetadata, chunkIndex: number): Uint8Array {
-  const aadString = [
+export function buildChunkAAD(
+  meta: FileMetadata,
+  chunkIndex: number,
+  version: 1 | 2 = 2,
+): Uint8Array {
+  const fields = [
     meta.transferId,
-    chunkIndex,
-    meta.totalChunks,
-    meta.size,
+    String(chunkIndex),
+    String(meta.totalChunks),
+    String(meta.size),
     meta.mime,
     meta.name,
-  ].join(":");
-  return new TextEncoder().encode(aadString);
+  ];
+  const encoder = new TextEncoder();
+  if (version === 1) return encoder.encode(fields.join(":"));
+
+  const label = encoder.encode(AAD_LABEL_V2);
+  const encoded = fields.map((f) => encoder.encode(f));
+  const total = label.length + encoded.reduce((n, f) => n + 4 + f.length, 0);
+  const out = new Uint8Array(total);
+  const view = new DataView(out.buffer);
+  out.set(label, 0);
+  let offset = label.length;
+  for (const field of encoded) {
+    view.setUint32(offset, field.length, false);
+    out.set(field, offset + 4);
+    offset += 4 + field.length;
+  }
+  return out;
 }
+
+const AAD_LABEL_V2 = "securesend/v2/chunk";
 
 /** Pack an encrypted frame: [IV][chunkIndex u32][ciphertext]. */
 export function packFrame(

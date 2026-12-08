@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { SessionState } from "../lib/session";
 import { saveAllAsZip } from "../lib/download";
 import { TransferProgressView } from "./TransferProgress";
@@ -53,17 +53,9 @@ export function ReceiverPanel({
     else onJoin(roomId, linkSecret, pass);
   };
 
-  // Auto-join if no passphrase is required.
-  useEffect(() => {
-    if (incompleteInvite) return;
-    if (!requiresPassphrase && !joined) {
-      setJoined(true);
-      join();
-    }
-    // Intentionally only re-run when the invite identity changes; `join` is a
-    // stable session action. (react-hooks/exhaustive-deps is not configured.)
-  }, [requiresPassphrase, joined, roomId, linkSecret, mode, incompleteInvite]);
-
+  // Joining is always an explicit tap. Link scanners and previewers open
+  // invite URLs automatically; auto-joining let them consume a live invite
+  // (or a burn-after-download copy) before the real recipient arrived.
   const handleJoin = () => {
     if (incompleteInvite) return;
     setJoined(true);
@@ -212,9 +204,19 @@ export function ReceiverPanel({
             />
           ))}
         </div>
+        {state?.burnPending && (
+          <p className="card__hint u-center u-mt-14">
+            Save your files first. Tapping Done deletes the stored copy from the
+            server, so this link won't work again.
+          </p>
+        )}
         <button
           className="btn btn--ghost btn--block u-mt-14"
-          onClick={onReset}
+          onClick={() => {
+            // Done is the recipient's confirmation that they have the files.
+            onSaved?.();
+            onReset();
+          }}
         >
           Done
         </button>
@@ -259,10 +261,16 @@ export function ReceiverPanel({
     <div className="card">
       <h2 className="card__title">You've been invited to receive files</h2>
       <p className="card__hint">
-        They'll be decrypted in your browser after a direct, encrypted
-        peer-to-peer connection is established with the sender. Keep this tab
-        open until it finishes.
+        {mode === "store"
+          ? "They'll be downloaded encrypted and decrypted in your browser. Keep this tab open until it finishes."
+          : "They'll be decrypted in your browser after a direct, encrypted peer-to-peer connection is established with the sender. Keep this tab open until it finishes."}
       </p>
+
+      {!requiresPassphrase && !joined && (
+        <button className="btn btn--block u-mt-18" onClick={handleJoin}>
+          Receive files
+        </button>
+      )}
 
       {requiresPassphrase && !joined && (
         <>

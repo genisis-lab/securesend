@@ -33,12 +33,14 @@ import { ConnectionType, WebRtcManager } from "./webrtc";
 import { FileReceiver, FileSender, ReceivedItem, TransferProgress } from "./transfer";
 import { bytesToBase64Url } from "./crypto";
 import { APP_BASE_URL, fetchIceServers, SIGNAL_URL } from "./config";
+import { PROTOCOL_VERSION } from "./control-channel";
 import { canStreamToDisk, createFileSink, FileSink } from "./file-sink";
 import {
   downloadStored,
   downloadStoredToDisk,
   canStreamStored,
   burnStored,
+  deleteStored,
   uploadStored,
 } from "./store-transfer";
 
@@ -66,6 +68,7 @@ export type SessionPhase =
   | "error"
   | "expired"
   | "cancelled"
+  | "deleted"
   | "peer-left";
 
 /** Whether a session uses live P2P or store-and-forward (R2). */
@@ -104,6 +107,12 @@ export interface SessionState {
   canStreamToDisk: boolean;
   /** Store-mode only: true once a streamed-to-disk save has completed. */
   savedToDisk: boolean;
+  /**
+   * Store-mode receiver only: the sender asked for burn-after-download and the
+   * stored copy is still on the server, waiting for the recipient to confirm
+   * a save. The UI tells the recipient that Done deletes it.
+   */
+  burnPending: boolean;
 }
 
 export type SessionListener = (state: SessionState) => void;
@@ -128,6 +137,7 @@ export class TransferSession {
     transferMode: "live",
     canStreamToDisk: false,
     savedToDisk: false,
+    burnPending: false,
   };
 
   private listeners = new Set<SessionListener>();
@@ -163,7 +173,12 @@ export class TransferSession {
    * saved the file. Held pending so a failed save (e.g. inside an in-app
    * browser) doesn't destroy the only copy. Null when there's nothing to burn.
    */
-  private pendingBurnId: string | null = null;
+  private pendingBurn: { id: string; linkSecret: string } | null = null;
+  /**
+   * Store-mode sender: the slot id + owner token, kept for this tab's
+   * lifetime so the sender can delete the stored copy before it expires.
+   */
+  private storeOwner: { id: string; token: string } | null = null;
   /**
    * Live streaming-to-disk: resolver for the deferred save-location gesture.
    * The FileReceiver's openSink factory parks here (returning a pending
@@ -289,7 +304,7 @@ export class TransferSession {
         phase: "uploading",
       });
 
-      const { id, expiresAt } = await uploadStored({
+      const { id, token, expiresAt } = await uploadStored({
         files: list,
         linkSecret: this.linkSecret,
         passphrase: this.passphrase,
@@ -299,6 +314,7 @@ export class TransferSession {
         onProgress: (p) => this.patch({ progress: p }),
       });
 
+      this.storeOwner = { id, token };
       const inviteUrl = buildStoreInviteUrl(id, this.linkSecret, !!this.passphrase);
       this.patch({
         roomId: id,
@@ -389,8 +405,12 @@ export class TransferSession {
       // Defer burn-after-download until the user confirms a save (see
       // confirmSaved). In an in-app browser the decrypt can succeed but the
       // save can fail, so we must not destroy the only copy yet.
-      this.pendingBurnId = result.burn ? storeId : null;
-      this.patch({ receivedFiles: result.items, phase: "complete" });
+      this.pendingBurn = result.burn ? { id: storeId, linkSecret } : null;
+      this.patch({
+        receivedFiles: result.items,
+        phase: "complete",
+        burnPending: result.burn,
+      });
     } catch (err) {
       this.fail(err);
     }
@@ -428,10 +448,29 @@ export class TransferSession {
    * Idempotent and best-effort: safe to call more than once.
    */
   confirmSaved(): void {
-    const id = this.pendingBurnId;
-    if (!id) return;
-    this.pendingBurnId = null;
-    void burnStored(id);
+    const pending = this.pendingBurn;
+    if (!pending) return;
+    this.pendingBurn = null;
+    this.patch({ burnPending: false });
+    void burnStored(pending.id, pending.linkSecret);
+  }
+
+  /**
+   * Sender: delete a stored transfer now instead of waiting for expiry. Uses
+   * the owner token from the upload, which only this tab holds.
+   */
+  async deleteStoredTransfer(): Promise<void> {
+    const owner = this.storeOwner;
+    if (!owner) return;
+    try {
+      await deleteStored(owner.id, owner.token);
+      this.storeOwner = null;
+      this.patch({ phase: "deleted", inviteUrl: null });
+    } catch (err) {
+      this.patch({
+        error: err instanceof Error ? err.message : "Couldn't delete the stored copy.",
+      });
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -571,11 +610,19 @@ export class TransferSession {
 
     // Fetch ICE servers (incl. short-lived TURN credentials) from the Worker.
     // TURN lets peers behind symmetric/carrier-grade NAT connect.
-    const iceServers = await fetchIceServers();
+    const iceServers = await fetchIceServers(this.state.roomId);
     if (!this.signaling || this.state.phase === "error") return; // torn down meanwhile
 
     this.rtc = new WebRtcManager(role, this.signaling, iceServers, {
-      onPeerPublicKey: (rawKey, salt) => {
+      onPeerPublicKey: (rawKey, salt, version) => {
+        if (version !== PROTOCOL_VERSION) {
+          this.fail(
+            new Error(
+              "The other device is running a different version of SecureSend. Reload SecureSend on both devices and try again.",
+            ),
+          );
+          return;
+        }
         void this.onPeerPublicKey(rawKey, salt);
       },
       onChannelOpen: () => this.onChannelOpen(),
@@ -688,6 +735,11 @@ export class TransferSession {
     if (!this.aesKey || !this.rtc) return;
     if (this.rtc.dataChannel?.readyState !== "open") return;
     if (this.sender || this.receiver) return; // already started
+    if (!this.direction) return;
+
+    // From here on every DataChannel control message is encrypted and
+    // sequenced under the session key (see control-channel.ts).
+    this.rtc.enableControlEncryption(this.aesKey, this.direction);
 
     if (this.direction === "send" && this.files.length > 0) {
       this.patch({ phase: "transferring" });

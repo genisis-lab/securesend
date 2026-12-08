@@ -236,6 +236,31 @@ describe("TransferSession state machine", () => {
     session.destroy();
   });
 
+  it("asks for TURN credentials for its own room and refuses an older peer", async () => {
+    const session = new TransferSession();
+    await session.startReceive("room-version12345", "k");
+    const ws = FakeWebSocket.last!;
+    ws.open();
+    ws.message({ kind: "welcome", role: "responder", peerPresent: true, expiresAt: Date.now() + 60000 });
+    ws.message({ kind: "peer-joined" });
+
+    await vi.waitFor(() => {
+      const urls = (fetch as any).mock.calls.map((c: any[]) => String(c[0]));
+      expect(urls.some((u: string) => u.includes("/api/ice?room=room-version12345"))).toBe(true);
+    });
+    // Let the WebRTC manager finish setting up after the ICE fetch.
+    await new Promise((r) => setTimeout(r, 0));
+
+    // A peer that doesn't announce protocol v2 sends plaintext control
+    // messages; the session must stop instead of failing mid-transfer.
+    const key = btoa(String.fromCharCode(...new Uint8Array(65).fill(4)));
+    const salt = btoa(String.fromCharCode(...new Uint8Array(16)));
+    ws.message({ kind: "signal", data: { type: "ecdh-public-key", payload: { key, salt } } });
+    await vi.waitFor(() => expect(session.snapshot.phase).toBe("error"));
+    expect(session.snapshot.error).toMatch(/different version/);
+    session.destroy();
+  });
+
   it("receiver arriving FIRST (sender left & rejoins) still progresses, no role stall", async () => {
     // Regression: previously the session tied transfer direction to the
     // server's connection-order slot. If the receiver connected before the

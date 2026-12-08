@@ -10,20 +10,26 @@
  *   - initiator (sender): creates the DataChannel and the SDP offer.
  *   - responder (receiver): answers and receives the DataChannel via ondatachannel.
  *
- * The DataChannel only ever carries ALREADY-ENCRYPTED bytes (see chunker.ts /
- * transfer.ts). WebRTC also encrypts the transport (DTLS-SRTP), so file data
- * is double-protected: app-layer AES-GCM + transport DTLS.
+ * The DataChannel only ever carries ALREADY-ENCRYPTED data: file frames are
+ * AES-GCM encrypted in transfer.ts, and control messages are encrypted and
+ * sequenced here through a SecureMessagePipe once the session key exists
+ * (see control-channel.ts). WebRTC also encrypts the transport (DTLS), but
+ * DTLS alone doesn't stop a malicious signaling relay, so nothing relies on it.
  */
 
 import { PeerRole, SignalData, SignalingClient } from "./signaling";
+import { ControlCipher, PROTOCOL_VERSION, SecureMessagePipe } from "./control-channel";
 
 export interface WebRtcEvents {
   onChannelOpen?: () => void;
   onChannelClose?: () => void;
   /** Raw DataChannel payload: string for control messages, ArrayBuffer for frames. */
   onMessage?: (data: ArrayBuffer | string) => void;
-  /** Fired when we receive the peer's raw public ECDH key + salt. */
-  onPeerPublicKey?: (rawPublicKey: Uint8Array, salt: Uint8Array) => void;
+  /**
+   * Fired when we receive the peer's raw public ECDH key + salt, with the
+   * peer's live-protocol version (0 when it didn't announce one).
+   */
+  onPeerPublicKey?: (rawPublicKey: Uint8Array, salt: Uint8Array, version: number) => void;
   onConnectionStateChange?: (state: RTCPeerConnectionState) => void;
   /** Fired when an automatic ICE restart is attempted to recover a drop. */
   onIceRestart?: () => void;
@@ -40,6 +46,8 @@ interface PublicKeyPayload {
   key: string;
   /** base64 HKDF salt */
   salt: string;
+  /** Live-protocol version (absent on peers older than v2). */
+  v?: number;
 }
 
 export class WebRtcManager {
@@ -54,6 +62,8 @@ export class WebRtcManager {
   private iceRestartAttempts = 0;
   private static readonly MAX_ICE_RESTARTS = 2;
   private closed = false;
+  /** Orders and encrypts DataChannel traffic once the session key exists. */
+  private pipe: SecureMessagePipe;
 
   constructor(
     role: PeerRole,
@@ -64,6 +74,18 @@ export class WebRtcManager {
     this.role = role;
     this.signaling = signaling;
     this.events = events;
+    this.pipe = new SecureMessagePipe(
+      {
+        sendText: (data) => {
+          if (this.channel?.readyState === "open") this.channel.send(data);
+        },
+        sendBinary: (data) => {
+          if (this.channel?.readyState === "open") this.channel.send(data as unknown as ArrayBuffer);
+        },
+      },
+      (data) => this.events.onMessage?.(data),
+      (reason) => this.events.onError?.(reason),
+    );
 
     this.pc = new RTCPeerConnection({ iceServers });
 
@@ -125,6 +147,7 @@ export class WebRtcManager {
     const payload: PublicKeyPayload = {
       key: bytesToBase64(rawPublicKey),
       salt: bytesToBase64(salt),
+      v: PROTOCOL_VERSION,
     };
     this.signaling.send({ type: "ecdh-public-key", payload });
   }
@@ -216,6 +239,7 @@ export class WebRtcManager {
           this.events.onPeerPublicKey?.(
             base64ToBytes(p.key),
             base64ToBytes(p.salt),
+            typeof p.v === "number" ? p.v : 0,
           );
           break;
         }
@@ -276,9 +300,10 @@ export class WebRtcManager {
     this.channel.addEventListener("open", () => this.events.onChannelOpen?.());
     this.channel.addEventListener("close", () => this.events.onChannelClose?.());
     this.channel.addEventListener("message", (ev) => {
-      // Strings carry JSON control messages; ArrayBuffers carry encrypted
-      // frames. Pass the native type through so the session can route it.
-      this.events.onMessage?.(ev.data as ArrayBuffer | string);
+      // Strings carry encrypted control messages; ArrayBuffers carry
+      // encrypted frames. The pipe decrypts control messages and delivers
+      // everything in arrival order (as JSON strings and ArrayBuffers).
+      this.pipe.receive(ev.data as ArrayBuffer | string);
     });
     this.channel.addEventListener("error", () =>
       this.events.onError?.("datachannel-error"),
@@ -297,18 +322,25 @@ export class WebRtcManager {
     if (this.channel) this.channel.bufferedAmountLowThreshold = bytes;
   }
 
-  /** Send raw bytes over the DataChannel (already encrypted by caller). */
-  sendBytes(data: Uint8Array | ArrayBuffer): void {
-    if (this.channel?.readyState === "open") {
-      this.channel.send(data as ArrayBuffer);
-    }
+  /**
+   * Install the session key for control messages. Call once the AES key is
+   * derived; inbound messages that arrived earlier are delivered after this.
+   */
+  enableControlEncryption(key: CryptoKey, direction: "send" | "receive"): void {
+    this.pipe.setCipher(new ControlCipher(key, direction));
   }
 
-  /** Send a small JSON control message over the DataChannel. */
-  sendControl(obj: unknown): void {
-    if (this.channel?.readyState === "open") {
-      this.channel.send(JSON.stringify(obj));
-    }
+  /** Send raw bytes over the DataChannel (already encrypted by caller). */
+  sendBytes(data: Uint8Array | ArrayBuffer): void {
+    this.pipe.sendBinary(data instanceof Uint8Array ? data : new Uint8Array(data));
+  }
+
+  /**
+   * Send a JSON control message, encrypted and sequenced under the session
+   * key. Resolves once it has been handed to the DataChannel.
+   */
+  sendControl(obj: unknown): Promise<void> {
+    return this.pipe.sendControl(obj);
   }
 
   close(): void {
