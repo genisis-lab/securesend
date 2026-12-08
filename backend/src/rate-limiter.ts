@@ -1,9 +1,9 @@
 /**
  * RateLimiter Durable Object — a simple per-key token bucket.
  *
- * One instance per client IP (routed via idFromName(ip)). Protects the
- * unauthenticated `POST /api/rooms` endpoint from abuse that would otherwise
- * let anyone spin up unbounded Durable Objects (cost + availability risk).
+ * One instance per client network (routed via idFromName(scope:clientKey),
+ * where IPv6 clients are grouped by /64). Protects the unauthenticated
+ * endpoints (room creation, ICE/TURN, store uploads) from abuse.
  *
  * Algorithm: fixed-capacity bucket that refills linearly over a window. Each
  * allowed request consumes one token. When empty, requests are rejected with
@@ -79,6 +79,24 @@ export function consumeBytes(
 }
 
 /**
+ * Pure refund step for the byte budget: return `sub` bytes that were reserved
+ * up front but never stored (a cancelled upload, or a completed upload that
+ * came in smaller than declared). Never goes below zero, and a refund that
+ * arrives after the window has rolled over is a no-op (the new window starts
+ * empty anyway).
+ */
+export function refundBytes(
+  prev: ByteBudgetState | undefined,
+  now: number,
+  sub: number,
+  windowMs: number,
+): ByteBudgetState | undefined {
+  if (!prev || now - prev.windowStart >= windowMs) return prev;
+  const sanitized = Number.isFinite(sub) && sub > 0 ? Math.floor(sub) : 0;
+  return { used: Math.max(0, prev.used - sanitized), windowStart: prev.windowStart };
+}
+
+/**
  * Pure token-bucket step. Given the previous bucket state and the current
  * time, refill linearly and attempt to consume one token. Returned so the
  * algorithm can be unit-tested without a Durable Object or wall clock.
@@ -147,6 +165,15 @@ export class RateLimiter implements DurableObject {
         7 * 24 * 60 * 60 * 1000,
       );
       const stored = await this.state.storage.get<ByteBudgetState>("bytes");
+      // Refund path: POST /bytes?sub=<n>&win=<ms> returns reserved bytes.
+      const sub = clampInt(url.searchParams.get("sub"), 0, 0, Number.MAX_SAFE_INTEGER);
+      if (sub > 0) {
+        const refunded = refundBytes(stored, now, sub, win);
+        if (refunded) await this.state.storage.put("bytes", refunded);
+        return new Response(JSON.stringify({ ok: true, used: refunded?.used ?? 0 }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       const { next, result } = consumeBytes(stored, now, add, cap, win);
       if (result.allowed && url.searchParams.get("check") !== "1") {
         await this.state.storage.put("bytes", next);

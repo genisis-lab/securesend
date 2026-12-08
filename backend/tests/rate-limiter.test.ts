@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { RateLimiter, consumeToken, consumeBytes, BucketState, ByteBudgetState } from "../src/rate-limiter";
+import { RateLimiter, consumeToken, consumeBytes, refundBytes, BucketState, ByteBudgetState } from "../src/rate-limiter";
 
 const CAP = 20;
 const WINDOW = 10 * 60 * 1000; // 10 minutes
@@ -157,5 +157,32 @@ describe("large stored transfer budgets", () => {
     for (let i = 0; i < 3; i++) expect((await call()).allowed).toBe(true);
     expect((await call(true)).allowed).toBe(false);
     expect((await call()).allowed).toBe(false);
+  });
+});
+
+describe("refundBytes", () => {
+  const WIN = 1000;
+  it("returns reserved bytes without going below zero", () => {
+    const prev: ByteBudgetState = { used: 100, windowStart: 0 };
+    expect(refundBytes(prev, 10, 40, WIN)).toEqual({ used: 60, windowStart: 0 });
+    expect(refundBytes(prev, 10, 500, WIN)).toEqual({ used: 0, windowStart: 0 });
+  });
+
+  it("ignores refunds after the window rolled over or with bad input", () => {
+    const prev: ByteBudgetState = { used: 100, windowStart: 0 };
+    expect(refundBytes(prev, WIN, 40, WIN)).toBe(prev);
+    expect(refundBytes(undefined, 10, 40, WIN)).toBeUndefined();
+    expect(refundBytes(prev, 10, -5, WIN)).toEqual({ used: 100, windowStart: 0 });
+  });
+
+  it("is reachable through the limiter's /bytes?sub endpoint", async () => {
+    const values = new Map<string, unknown>();
+    const limiter = new RateLimiter({ storage: {
+      get: async (key: string) => values.get(key),
+      put: async (key: string, value: unknown) => { values.set(key, value); },
+    } } as any);
+    await limiter.fetch(new Request("https://rl/bytes?add=100"));
+    await limiter.fetch(new Request("https://rl/bytes?sub=30"));
+    expect((values.get("bytes") as ByteBudgetState).used).toBe(70);
   });
 });
