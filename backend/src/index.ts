@@ -2,9 +2,11 @@
  * SecureSend signaling Worker entry point.
  *
  * Responsibilities (and ONLY these):
- *   1. Generate fresh random room IDs (`POST /api/rooms`) — rate-limited per IP.
- *   2. Hand out short-lived ICE/TURN credentials (`GET /api/ice`) so peers
- *      behind strict/symmetric NATs can still connect. TURN only relays
+ *   1. Create fresh random rooms (`POST /api/rooms`) — rate-limited per
+ *      client network. Only rooms created here accept WebSocket connections.
+ *   2. Hand out short-lived ICE/TURN credentials (`GET /api/ice?room=<id>`)
+ *      to rooms that have both peers connected, so peers behind
+ *      strict/symmetric NATs can still connect. TURN only relays
  *      already-encrypted bytes, so end-to-end encryption is preserved.
  *   3. Upgrade `GET /api/rooms/:id/ws` requests to WebSocket and hand them to
  *      the matching SignalingRoom Durable Object.
@@ -18,6 +20,7 @@ import { SignalingRoom } from "./room";
 import { RateLimiter } from "./rate-limiter";
 import type { RateLimitResult } from "./rate-limiter";
 import { handleStore, sweepExpiredStores } from "./storage";
+import type { StoreBudget } from "./storage";
 
 export { SignalingRoom, RateLimiter };
 
@@ -27,15 +30,13 @@ export interface Env
     | "BLOBS"
     | "ALLOWED_ORIGINS"
     | "ROOM_TTL_SECONDS"
-    | "RECONNECT_GRACE_SECONDS"
     | "STORE_TTL_SECONDS"
     | "STORE_BYTE_CAP"
   > {
   /** R2 bucket for optional store-and-forward (encrypted blobs only). */
   BLOBS?: R2Bucket;
-  ALLOWED_ORIGINS: string;
+  ALLOWED_ORIGINS?: string;
   ROOM_TTL_SECONDS: string;
-  RECONNECT_GRACE_SECONDS: string;
   /** Store-and-forward TTL. */
   STORE_TTL_SECONDS?: string;
   /** Per-IP store byte budget (bytes) and window (ms); optional overrides. */
@@ -70,18 +71,26 @@ export function isValidRoomId(id: string): boolean {
   return /^[A-Za-z0-9_-]{16,48}$/.test(id);
 }
 
-export function corsHeaders(origin: string | null, allowed: string): HeadersInit {
+/** Parse ALLOWED_ORIGINS. A missing value allows nothing (fail closed). */
+function originList(allowed: string | undefined): string[] {
+  return (allowed ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function corsHeaders(origin: string | null, allowed: string | undefined): HeadersInit {
   // When ALLOWED_ORIGINS is "*", echo any origin. Otherwise only allow listed.
-  const list = allowed.split(",").map((s) => s.trim());
+  const list = originList(allowed);
   let allowOrigin: string | undefined;
-  if (allowed.trim() === "*") {
+  if ((allowed ?? "").trim() === "*") {
     allowOrigin = origin ?? "*";
   } else if (origin && list.includes(origin)) {
     allowOrigin = origin;
   }
   const headers: Record<string, string> = {
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, X-Token, X-Manifest",
+    "Access-Control-Allow-Headers": "Content-Type, X-Token, X-Manifest, X-Burn-Token",
     "Access-Control-Max-Age": "86400",
     Vary: "Origin",
   };
@@ -92,30 +101,59 @@ export function corsHeaders(origin: string | null, allowed: string): HeadersInit
 /**
  * Is `origin` permitted by the ALLOWED_ORIGINS policy?
  *
- * CORS headers don't apply to the WebSocket handshake, so a non-browser client
- * could otherwise open `/api/rooms/:id/ws` directly. We enforce the same
- * origin allow-list on the upgrade request. A wildcard policy ("*", dev only)
+ * CORS headers don't apply to the WebSocket handshake, so another website's
+ * JavaScript could otherwise open `/api/rooms/:id/ws` from a visitor's
+ * browser. We enforce the same origin allow-list on the upgrade request. This
+ * only constrains browsers: a non-browser client can send any Origin header,
+ * so it is not an authentication boundary. A wildcard policy ("*", dev only)
  * permits everything, INCLUDING a missing Origin header; a locked-down policy
- * rejects both disallowed and absent origins.
+ * rejects both disallowed and absent origins, and a missing ALLOWED_ORIGINS
+ * rejects everything.
  */
-export function isOriginAllowed(origin: string | null, allowed: string): boolean {
-  if (allowed.trim() === "*") return true;
+export function isOriginAllowed(origin: string | null, allowed: string | undefined): boolean {
+  if ((allowed ?? "").trim() === "*") return true;
   if (!origin) return false;
-  return allowed
-    .split(",")
-    .map((s) => s.trim())
-    .includes(origin);
+  return originList(allowed).includes(origin);
 }
 
 /**
- * Client IP for rate-limit bucketing. Cloudflare sets CF-Connecting-IP at the
+ * Rate-limit bucket for a client address. IPv4 addresses are used as-is.
+ * IPv6 addresses are grouped by their /64 prefix: a single subscriber usually
+ * controls a whole /64, so keying on the full address would let one client
+ * mint a fresh bucket per request by rotating addresses.
+ */
+export function rateLimitKey(ip: string | null): string {
+  if (!ip) return "anonymous";
+  const addr = ip.trim().toLowerCase();
+  if (!addr.includes(":")) return addr; // IPv4
+  const mapped = addr.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (mapped) return mapped[1]; // IPv4-mapped IPv6
+  let hextets: string[];
+  if (addr.includes("::")) {
+    const [head, tail] = addr.split("::", 2);
+    const headParts = head ? head.split(":") : [];
+    const tailParts = tail ? tail.split(":") : [];
+    const missing = Math.max(0, 8 - headParts.length - tailParts.length);
+    hextets = [...headParts, ...Array<string>(missing).fill("0"), ...tailParts];
+  } else {
+    hextets = addr.split(":");
+  }
+  const prefix = hextets
+    .slice(0, 4)
+    .map((h) => (parseInt(h, 16) || 0).toString(16));
+  while (prefix.length < 4) prefix.push("0");
+  return `${prefix.join(":")}::/64`;
+}
+
+/**
+ * Client key for rate-limit bucketing. Cloudflare sets CF-Connecting-IP at the
  * edge and clients cannot forge it. We deliberately do NOT fall back to
  * X-Forwarded-For: that header is attacker-controlled, so honoring it would
  * let a client mint a fresh rate-limit bucket per request and bypass every
  * budget. (Local dev without the CF header simply shares one bucket.)
  */
 function clientKey(request: Request): string {
-  return request.headers.get("CF-Connecting-IP") || "anonymous";
+  return rateLimitKey(request.headers.get("CF-Connecting-IP"));
 }
 
 /** Check the per-IP rate limit via the RateLimiter Durable Object. */
@@ -159,30 +197,48 @@ const STORE_RL = { cap: 6, win: 60 * 60 * 1000 };
 const ICE_RL = { cap: 60, win: 60 * 60 * 1000 };
 
 /**
- * Per-IP byte budget for stored transfers, charged at completion when the real
- * size is known. Defaults to the DO's 20 GiB / 24h; override via env.
+ * Per-network byte budget for stored transfers. The declared ciphertext size
+ * is reserved when a slot is created (so abandoned uploads count) and unused
+ * bytes are refunded later. Defaults to the DO's 20 GiB / 24h; override via env.
  */
-async function chargeStoreBytes(
-  request: Request,
-  env: Env,
-  size: number,
-  checkOnly = false,
-): Promise<boolean> {
-  try {
-    const cap = parseInt(env.STORE_BYTE_CAP ?? "", 10);
-    const win = parseInt(env.STORE_BYTE_WINDOW_MS ?? "", 10);
-    const id = env.RATE_LIMITER.idFromName(`storebytes:${clientKey(request)}`);
-    const stub = env.RATE_LIMITER.get(id);
-    const params = new URLSearchParams({ add: String(Math.max(0, Math.floor(size))) });
-    if (checkOnly) params.set("check", "1");
-    if (Number.isFinite(cap) && cap > 0) params.set("cap", String(cap));
+function storeBudget(request: Request, env: Env): StoreBudget {
+  const cap = parseInt(env.STORE_BYTE_CAP ?? "", 10);
+  const win = parseInt(env.STORE_BYTE_WINDOW_MS ?? "", 10);
+  const withWindow = (params: URLSearchParams) => {
     if (Number.isFinite(win) && win > 0) params.set("win", String(win));
-    const res = await stub.fetch("https://rl/bytes?" + params.toString());
-    const data = (await res.json()) as { allowed: boolean };
-    return data.allowed;
-  } catch {
-    return false;
-  }
+    return params;
+  };
+  return {
+    async reserve(size: number): Promise<string | null> {
+      try {
+        const id = env.RATE_LIMITER.idFromName(`storebytes:${clientKey(request)}`);
+        const params = withWindow(
+          new URLSearchParams({ add: String(Math.max(0, Math.floor(size))) }),
+        );
+        if (Number.isFinite(cap) && cap > 0) params.set("cap", String(cap));
+        const res = await env.RATE_LIMITER.get(id).fetch("https://rl/bytes?" + params.toString());
+        const data = (await res.json()) as { allowed: boolean };
+        return data.allowed ? id.toString() : null;
+      } catch {
+        return null; // fail closed: storage costs real money
+      }
+    },
+    async refund(bucket: string, size: number): Promise<void> {
+      const id = env.RATE_LIMITER.idFromString(bucket);
+      const params = withWindow(new URLSearchParams({ sub: String(Math.floor(size)) }));
+      await env.RATE_LIMITER.get(id).fetch("https://rl/bytes?" + params.toString());
+    },
+  };
+}
+
+/** Max TURN credential sets handed out per room (handshake retries included). */
+const MAX_ICE_PER_ROOM = 8;
+
+function jsonResponse(body: unknown, status: number, headers: HeadersInit): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json", ...headers },
+  });
 }
 
 /** STUN servers (always safe to expose). */
@@ -275,8 +331,14 @@ export default {
       );
     }
 
-    // ICE/TURN servers for the client's RTCPeerConnection.
+    // ICE/TURN servers for the client's RTCPeerConnection. TURN relay is a
+    // paid resource, so credentials go only to a room created here that has
+    // both peers connected, at most MAX_ICE_PER_ROOM times per room.
     if (url.pathname === "/api/ice" && request.method === "GET") {
+      const roomId = url.searchParams.get("room") ?? "";
+      if (!isValidRoomId(roomId)) {
+        return jsonResponse({ error: "room-required" }, 400, cors);
+      }
       const rl = await rateLimit(request, env, "ice", ICE_RL);
       if (!rl.allowed) {
         return new Response(
@@ -290,6 +352,20 @@ export default {
             },
           },
         );
+      }
+      let eligible = false;
+      try {
+        const stub = env.SIGNALING_ROOM.get(env.SIGNALING_ROOM.idFromName(roomId));
+        const res = await stub.fetch(
+          `https://room/ice-eligible?max=${MAX_ICE_PER_ROOM}`,
+          { method: "POST" },
+        );
+        eligible = res.ok;
+      } catch {
+        eligible = false;
+      }
+      if (!eligible) {
+        return jsonResponse({ error: "room-not-ready" }, 403, cors);
       }
       const iceServers = await buildIceServers(env);
       return new Response(JSON.stringify({ iceServers }), {
@@ -318,6 +394,16 @@ export default {
         );
       }
       const roomId = generateRoomId();
+      // Register the room with its Durable Object. WebSocket connects to ids
+      // that were never created here are refused, so this endpoint's rate
+      // limit can't be skipped by inventing room ids.
+      try {
+        const stub = env.SIGNALING_ROOM.get(env.SIGNALING_ROOM.idFromName(roomId));
+        const init = await stub.fetch("https://room/init", { method: "POST" });
+        if (!init.ok) throw new Error(`init ${init.status}`);
+      } catch {
+        return jsonResponse({ error: "room-unavailable" }, 503, cors);
+      }
       return new Response(JSON.stringify({ roomId }), {
         status: 201,
         headers: { "Content-Type": "application/json", ...cors },
@@ -344,11 +430,7 @@ export default {
           );
         }
       }
-      const stored = await handleStore(
-        request, env, cors,
-        (size) => chargeStoreBytes(request, env, size),
-        (size) => chargeStoreBytes(request, env, size, true),
-      );
+      const stored = await handleStore(request, env, cors, storeBudget(request, env));
       if (stored) return stored;
       // R2 not configured -> feature unavailable.
       return new Response(
@@ -371,7 +453,9 @@ export default {
         });
       }
       // CORS headers don't gate WebSocket handshakes, so enforce the origin
-      // allow-list here to stop non-browser clients from opening rooms.
+      // allow-list here to stop other websites from opening rooms through a
+      // visitor's browser. (Non-browser clients can still forge Origin; the
+      // room itself refuses ids that weren't created via POST /api/rooms.)
       if (!isOriginAllowed(origin, env.ALLOWED_ORIGINS)) {
         return new Response("Forbidden origin", { status: 403, headers: cors });
       }
