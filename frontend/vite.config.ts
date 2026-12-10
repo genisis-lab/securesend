@@ -19,11 +19,27 @@ export function stripDevCsp(): Plugin {
   };
 }
 
+/**
+ * `npm run dev` only: Vite injects CSS through <style> tags, which the page's
+ * `style-src 'self'` blocks, so the dev server rendered unstyled. Production
+ * builds ship real stylesheet files and keep the strict policy.
+ */
+export function allowDevInlineStyles(): Plugin {
+  return {
+    name: "securesend-dev-inline-styles",
+    apply: "serve",
+    transformIndexHtml(html) {
+      return html.replace("style-src 'self'", "style-src 'self' 'unsafe-inline'");
+    },
+  };
+}
+
 // https://vitejs.dev/config/
 export default defineConfig({
   plugins: [
     react(),
     stripDevCsp(),
+    allowDevInlineStyles(),
     VitePWA({
       // injectManifest: we ship our own service worker (src/sw.ts) so we can
       // handle the POST file-share-target. The plugin still injects the

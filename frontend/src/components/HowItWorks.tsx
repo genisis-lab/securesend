@@ -1,7 +1,7 @@
 /**
  * HowItWorks — plain-language explainer shown at the bottom of the app.
- * No jargon: describes the flow and the key requirement that BOTH people keep
- * the app open during the transfer (it's a live, direct connection).
+ * No jargon: describes the flow for both delivery methods. Shown on the home
+ * screen only; recipients opening a link get their own instructions.
  */
 export function HowItWorks() {
   return (
@@ -30,9 +30,11 @@ export function HowItWorks() {
         <li className="how__step">
           <span className="how__num">3</span>
           <div>
-            <strong>They open the link.</strong> Their browser connects{" "}
-            <em>directly</em> to yours and the file streams across, still
-            encrypted the whole way. It’s decrypted only on their device.
+            <strong>They open the link.</strong> With <strong>Live</strong>, their
+            browser connects <em>directly</em> to yours while you both have the
+            page open. With <strong>Send for later</strong>, they download a
+            temporary encrypted copy whenever they're ready. Either way, it's
+            decrypted only on their device.
           </div>
         </li>
         <li className="how__step">
@@ -43,21 +45,6 @@ export function HowItWorks() {
           </div>
         </li>
       </ol>
-
-      <div className="how__callout">
-        <AppIcon icon={Hourglass} size={21} weight="duotone" />
-        <div>
-          <strong>Two ways to send.</strong> With <strong>Live</strong> (the default,
-          most private) the encrypted file goes between your browsers in real time
-          — SecureSend doesn't save a copy, but you both need the app open at the
-          same time, so keep this tab open until it finishes. With{" "}
-          <strong>Send for later</strong> the file is encrypted in your browser and
-          stored temporarily in encrypted form so your friend can grab it whenever
-          — you can close the app once it uploads. Either way, SecureSend never
-          receives plaintext files or decryption keys, and stored copies auto-delete
-          when the link expires.
-        </div>
-      </div>
 
       <p className="how__privacy">
         <AppIcon icon={ShieldCheck} size={19} weight="duotone" />
@@ -72,6 +59,5 @@ export function HowItWorks() {
     </section>
   );
 }
-import { Hourglass } from "@phosphor-icons/react/Hourglass";
 import { ShieldCheck } from "@phosphor-icons/react/ShieldCheck";
 import { AppIcon } from "./AppIcon";

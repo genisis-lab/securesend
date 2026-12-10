@@ -43,7 +43,7 @@ export function Hero({ onHome, isHome, showInstall, justInstalled, onInstall }: 
             showInstall && (
               <button
                 type="button"
-                className="btn btn--ghost home-btn"
+                className="btn btn--ghost home-btn install-btn"
                 onClick={onInstall}
                 aria-label="Install SecureSend app"
               >

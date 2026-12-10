@@ -41,6 +41,28 @@ function change(el: HTMLInputElement | HTMLTextAreaElement, value: string) {
   });
 }
 
+const baseState = {
+  phase: "idle",
+  role: "initiator",
+  roomId: "room",
+  inviteUrl: null,
+  fingerprint: null,
+  progress: null,
+  error: null,
+  receivedFiles: [],
+  requiresPassphrase: false,
+  expiresAt: Date.now() + 600_000,
+  reconnecting: false,
+  recoveringConnection: false,
+  delivered: false,
+  itemCount: 1,
+  connectionType: null,
+  transferMode: "live",
+  canStreamToDisk: false,
+  savedToDisk: false,
+  burnPending: false,
+};
+
 describe("<SenderPanel>", () => {
   it("lets senders rename, reorder, and include a note with multiple files", () => {
     const onStart = vi.fn();
@@ -110,9 +132,10 @@ describe("<SenderPanel>", () => {
     expect(passphraseInput?.value.split("-").length).toBe(4);
   });
 
-  it("returns to the top when a send-for-later upload starts", () => {
+  it("brings the panel back into view when a send-for-later upload starts", () => {
     const onStart = vi.fn();
-    const scrollTo = vi.mocked(window.scrollTo);
+    const scrollIntoView = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoView;
     render(
       <SenderPanel
         state={null}
@@ -127,6 +150,13 @@ describe("<SenderPanel>", () => {
       button.textContent?.includes("Send for later"),
     );
     click(store ?? null);
+    // Stored copies have a fixed lifetime, so it's stated, not offered.
+    expect(container.querySelector("#expiry-select")).toBeNull();
+    expect(container.textContent).toContain("Expires after 24 hours");
+
+    // The user has scrolled down to the button: the panel top is off screen.
+    const card = container.querySelector(".card") as HTMLElement;
+    vi.spyOn(card, "getBoundingClientRect").mockReturnValue({ top: -400 } as DOMRect);
     const create = [...container.querySelectorAll("button")].find((button) =>
       button.textContent?.includes("Create secure invite"),
     );
@@ -139,7 +169,56 @@ describe("<SenderPanel>", () => {
       "store",
       false,
     );
-    expect(scrollTo).toHaveBeenCalledWith({ top: 0, left: 0, behavior: "smooth" });
+    expect(scrollIntoView).toHaveBeenCalledWith({ behavior: "smooth", block: "start" });
+  });
+
+  it("headlines the invite screen and says what's being sent", () => {
+    const files = [
+      new File(["a".repeat(2048)], "photo.jpg", { type: "image/jpeg" }),
+      new File(["b".repeat(1024)], "notes.pdf", { type: "application/pdf" }),
+    ];
+    const onStart = vi.fn();
+    render(
+      <SenderPanel state={null} onStart={onStart} onCancel={() => {}} onReset={() => {}} initialFiles={files} />,
+    );
+    click(
+      [...container.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("Create secure invite"),
+      ) ?? null,
+    );
+    const waiting = {
+      ...baseState,
+      phase: "waiting-for-peer",
+      inviteUrl: "https://example.test/#/r/room/k/secret",
+      transferMode: "live",
+      itemCount: 2,
+    };
+    render(
+      <SenderPanel state={waiting as any} onStart={onStart} onCancel={() => {}} onReset={() => {}} initialFiles={files} />,
+    );
+    expect(container.querySelector("h2")?.textContent).toBe("Share this link");
+    expect(container.textContent).toContain("2 files · 3.07 KB");
+    expect(container.textContent).toContain("photo.jpg");
+    // No passphrase: the warning suggests one for next time, not "below".
+    expect(container.textContent).toContain("next time, add a passphrase");
+    expect(container.textContent).not.toContain("passphrase below");
+
+    // The safety code stays on screen once the transfer starts.
+    render(
+      <SenderPanel
+        state={{ ...waiting, phase: "transferring", fingerprint: "ABCD 1234" } as any}
+        onStart={onStart}
+        onCancel={() => {}}
+        onReset={() => {}}
+        initialFiles={files}
+      />,
+    );
+    expect(container.querySelector("h2")?.textContent).toBe("Sending 2 files");
+    expect(container.querySelector(".fingerprint")?.textContent).toBe("ABCD 1234");
+    const cancel = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent === "Cancel transfer",
+    );
+    expect(cancel?.className).toContain("btn--danger-outline");
   });
 
   it("lets the sender delete a stored copy from the share screen", async () => {

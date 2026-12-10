@@ -473,8 +473,10 @@ export async function downloadStored(opts: {
   linkSecret: string;
   passphrase?: string;
   onProgress: (p: TransferProgress) => void;
+  /** Aborting stops the download and rejects with Error("cancelled"). */
+  signal?: AbortSignal;
 }): Promise<{ items: ReceivedItem[]; burn: boolean }> {
-  const { id, linkSecret, passphrase, onProgress } = opts;
+  const { id, linkSecret, passphrase, onProgress, signal } = opts;
 
   // 1. Fetch + decrypt the manifest (shared with the streaming path).
   const { key, manifest, burn, format } = await fetchManifest(id, linkSecret, passphrase);
@@ -485,7 +487,8 @@ export async function downloadStored(opts: {
     (n, f) => n + f.byteLength,
     0,
   );
-  const blobBytes = await fetchBlobWithResume(id, totalCipherBytes, (recv) => {
+  throwIfCancelled(signal);
+  const blobBytes = await fetchBlobWithResume(id, totalCipherBytes, signal, (recv) => {
     // Coarse download progress (pre-decrypt) so the UI moves during the fetch.
     if (totalCipherBytes > 0) {
       onProgress({
@@ -507,6 +510,7 @@ export async function downloadStored(opts: {
 
   // 3. Decrypt each file's frame region and reassemble.
   for (let i = 0; i < manifest.files.length; i++) {
+    throwIfCancelled(signal);
     const entry = manifest.files[i];
     const region = blobBytes.subarray(
       entry.byteOffset,
@@ -592,8 +596,10 @@ export async function downloadStoredToDisk(opts: {
   linkSecret: string;
   passphrase?: string;
   onProgress: (p: TransferProgress) => void;
+  /** Aborting stops the download, discards the partial file, and rejects with Error("cancelled"). */
+  signal?: AbortSignal;
 }): Promise<StreamDownloadResult> {
-  const { id, linkSecret, passphrase, onProgress } = opts;
+  const { id, linkSecret, passphrase, onProgress, signal } = opts;
 
   const { key, manifest, burn, format } = await fetchManifest(id, linkSecret, passphrase);
   if (manifest.files.length !== 1) {
@@ -608,9 +614,10 @@ export async function downloadStoredToDisk(opts: {
   // Stream the ciphertext body and de-frame as bytes arrive.
   let blobRes: Response;
   try {
-    blobRes = await fetchSafe(`${httpBase()}/api/store/${encodeURIComponent(id)}`);
+    blobRes = await fetchSafe(`${httpBase()}/api/store/${encodeURIComponent(id)}`, { signal });
   } catch (err) {
     await sink.abort();
+    throwIfCancelled(signal);
     throw err;
   }
   if (!blobRes.ok || !blobRes.body) {
@@ -660,9 +667,10 @@ export async function downloadStoredToDisk(opts: {
   // drops mid-download. `deframer.consumed` tracks how many ciphertext bytes
   // we've durably processed, so we restart exactly there instead of from zero.
   try {
-    await streamWithResume(blobRes, id, deframer);
+    await streamWithResume(blobRes, id, deframer, signal);
   } catch (err) {
     await sink.abort();
+    throwIfCancelled(signal);
     throw failed ?? friendlyNetworkError(err);
   }
 
@@ -693,16 +701,19 @@ async function streamWithResume(
   firstResponse: Response,
   id: string,
   deframer: StreamDeframer,
+  signal?: AbortSignal,
 ): Promise<void> {
   let response: Response | null = firstResponse;
   let attempt = 0;
 
   for (;;) {
+    throwIfCancelled(signal);
     if (!response) {
       // Re-request the remaining bytes from where we left off.
       response = await fetchSafe(`${httpBase()}/api/store/${encodeURIComponent(id)}`, {
         headers: { Range: `bytes=${deframer.consumed}-` },
         cache: "no-store",
+        signal,
       });
       // 200 (server ignored Range) is only safe if we haven't consumed anything;
       // otherwise we'd double-feed already-processed bytes.
@@ -726,6 +737,7 @@ async function streamWithResume(
       // A decrypt failure is fatal (thrown from the deframer callback) — don't
       // retry it as if it were a network blip.
       if (deframer.failed) throw err;
+      throwIfCancelled(signal);
       attempt += 1;
       if (attempt >= RESUME_MAX_ATTEMPTS) throw friendlyNetworkError(err);
       await new Promise((r) => setTimeout(r, 400 * 2 ** (attempt - 1)));
@@ -746,6 +758,7 @@ async function streamWithResume(
 async function fetchBlobWithResume(
   id: string,
   expectedBytes: number,
+  signal: AbortSignal | undefined,
   onBytes?: (received: number) => void,
 ): Promise<Uint8Array> {
   const url = `${httpBase()}/api/store/${encodeURIComponent(id)}`;
@@ -754,12 +767,14 @@ async function fetchBlobWithResume(
   let attempt = 0;
 
   for (;;) {
+    throwIfCancelled(signal);
     const headers: Record<string, string> =
       received > 0 ? { Range: `bytes=${received}-` } : {};
     let response: Response;
     try {
-      response = await fetch(url, { headers, cache: "no-store" });
+      response = await fetch(url, { headers, cache: "no-store", signal });
     } catch (err) {
+      throwIfCancelled(signal);
       attempt += 1;
       if (attempt >= RESUME_MAX_ATTEMPTS) throw friendlyNetworkError(err);
       await new Promise((r) => setTimeout(r, 400 * 2 ** (attempt - 1)));
@@ -799,11 +814,42 @@ async function fetchBlobWithResume(
       if (received >= expectedBytes) return out;
       // Stream ended early without an error: loop to resume from `received`.
     } catch (err) {
+      throwIfCancelled(signal);
       attempt += 1;
       if (attempt >= RESUME_MAX_ATTEMPTS) throw friendlyNetworkError(err);
       await new Promise((r) => setTimeout(r, 400 * 2 ** (attempt - 1)));
     }
   }
+}
+
+/** What a recipient sees before downloading a stored transfer. */
+export interface StoredPreview {
+  files: { name: string; size: number; mime: string }[];
+  totalBytes: number;
+  /** Burn-after-download is on for this transfer. */
+  burn: boolean;
+}
+
+/**
+ * Decrypt only the manifest of a stored transfer, so the recipient can see
+ * file names and sizes before downloading anything. Read-only: it never
+ * triggers burn-after-download.
+ */
+export async function previewStored(
+  id: string,
+  linkSecret: string,
+  passphrase?: string,
+): Promise<StoredPreview> {
+  const { manifest, burn } = await fetchManifest(id, linkSecret, passphrase);
+  const files = manifest.files.map((f) => ({ name: f.name, size: f.size, mime: f.mime }));
+  return { files, totalBytes: files.reduce((n, f) => n + f.size, 0), burn };
+}
+
+/** Error message used when a download is stopped by the user. */
+export const CANCELLED = "cancelled";
+
+function throwIfCancelled(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new Error(CANCELLED);
 }
 
 /**

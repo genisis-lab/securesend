@@ -1,4 +1,7 @@
 import { ConnectionType } from "../lib/webrtc";
+import { ArrowsClockwise } from "@phosphor-icons/react/ArrowsClockwise";
+import { Lightning } from "@phosphor-icons/react/Lightning";
+import { AppIcon } from "./AppIcon";
 
 interface Props {
   type: ConnectionType | null;
@@ -17,7 +20,7 @@ export function ConnectionBadge({ type }: Props) {
   if (type === "relay") {
     return (
       <div className="conn-badge conn-badge--relay" title="Relayed via TURN — still end-to-end encrypted">
-        <span aria-hidden>🔁</span>
+        <AppIcon icon={ArrowsClockwise} size={17} weight="bold" />
         <span>
           Connection health: fallback relay via TURN. Still end-to-end encrypted
           — the relay only sees scrambled data.
@@ -28,7 +31,7 @@ export function ConnectionBadge({ type }: Props) {
 
   return (
     <div className="conn-badge conn-badge--direct" title="Direct peer-to-peer connection">
-      <span aria-hidden>⚡</span>
+      <AppIcon icon={Lightning} size={17} weight="fill" />
       <span>Connection health: direct peer-to-peer connection</span>
     </div>
   );

@@ -3,7 +3,8 @@ import { useTransferSession } from "./hooks/useTransferSession";
 import { useInstallPrompt } from "./hooks/useInstallPrompt";
 import { useServiceWorker } from "./hooks/useServiceWorker";
 import { useOnlineStatus } from "./hooks/useOnlineStatus";
-import { parseInviteFromHash } from "./lib/session";
+import { parseInviteFromHash, SessionPhase } from "./lib/session";
+import { previewStored } from "./lib/store-transfer";
 import { parseSharedContent } from "./lib/share-target";
 import {
   clearSharedPayload,
@@ -22,6 +23,19 @@ import { HowItWorks } from "./components/HowItWorks";
 import { AppIcon } from "./components/AppIcon";
 import { Broadcast } from "@phosphor-icons/react/Broadcast";
 import { Warning } from "@phosphor-icons/react/Warning";
+
+/** Phases where a transfer is under way and extra cards would only distract. */
+const ACTIVE_PHASES: ReadonlySet<SessionPhase> = new Set<SessionPhase>([
+  "creating-room",
+  "waiting-for-peer",
+  "peer-connected",
+  "key-exchange",
+  "connecting-webrtc",
+  "transferring",
+  "uploading",
+  "downloading",
+  "ready-to-save",
+]);
 
 type Route =
   | { kind: "home" }
@@ -103,12 +117,17 @@ export function App() {
     if (params.has("shared")) cleanUrl();
   }, []);
 
-  // A transfer is "done" once we reach a terminal success phase — a nice soft
-  // signal, but install UI no longer requires it (we advertise up front).
-  const hasSucceeded =
-    state?.phase === "complete" || state?.phase === "stored";
+  // The install banner waits until a transfer has worked once this session:
+  // offering it before the person has done anything pushed the send form
+  // down on phones. The header Install button is always available.
+  const [hasSucceeded, setHasSucceeded] = useState(false);
+  const phase = state?.phase ?? "idle";
+  useEffect(() => {
+    if (phase === "complete" || phase === "stored") setHasSucceeded(true);
+  }, [phase]);
+  const transferActive = ACTIVE_PHASES.has(phase);
 
-  const install = useInstallPrompt({ hasSucceeded, requireSuccess: false });
+  const install = useInstallPrompt({ hasSucceeded, requireSuccess: true });
 
   // Keep route in sync with hash changes (e.g. user pastes a link).
   useEffect(() => {
@@ -170,16 +189,6 @@ export function App() {
             </div>
           )}
 
-          <InstallPrompt
-            visible={install.visible && online}
-            canPromptInstall={install.canPromptInstall}
-            manualGuide={install.manualGuide}
-            isIosNeedsSafari={install.isIosNeedsSafari}
-            autoExpandSteps={install.autoExpandSteps}
-            onInstall={install.promptInstall}
-            onDismiss={install.dismiss}
-          />
-
           {state?.reconnecting && (
             <div className="reconnect-banner">
               <span className="dot dot--live" />
@@ -198,7 +207,7 @@ export function App() {
                 initialText={sharedText}
                 initialFiles={sharedFiles}
               />
-              <PasteLink onOpen={openPastedLink} />
+              {phase === "idle" && <PasteLink onOpen={openPastedLink} />}
             </>
           ) : (
             <>
@@ -211,26 +220,32 @@ export function App() {
                 requiresPassphrase={route.requiresPassphrase}
                 onJoin={startReceive}
                 onStoreJoin={startStoreReceive}
+                onStorePreview={previewStored}
                 onDownloadToDisk={downloadToDisk}
                 onChooseLiveSave={chooseLiveSaveLocation}
                 onSkipLiveSave={skipLiveSaveLocation}
                 onSaved={confirmSaved}
+                onCancel={cancel}
                 onReset={goHome}
               />
             </>
           )}
+
+          {/* Offered after a transfer works, below the result, so it never
+              pushes the link or the files down. */}
+          <InstallPrompt
+            visible={install.visible && online && !transferActive}
+            canPromptInstall={install.canPromptInstall}
+            manualGuide={install.manualGuide}
+            isIosNeedsSafari={install.isIosNeedsSafari}
+            autoExpandSteps={install.autoExpandSteps}
+            onInstall={install.promptInstall}
+            onDismiss={install.dismiss}
+          />
         </main>
       </div>
 
-      <HowItWorks />
-
-      <footer className="footer">
-        <p>
-          End-to-end encrypted file transfer. Live mode sends encrypted data between
-          browsers without storing a copy. Send for later keeps only an encrypted
-          copy briefly, then auto-deletes it.
-        </p>
-      </footer>
+      {route.kind === "home" && <HowItWorks />}
 
       <UpdateToast
         needRefresh={sw.needRefresh}

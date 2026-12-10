@@ -5,6 +5,7 @@ import {
   downloadStoredToDisk,
   burnStored,
   deleteStored,
+  previewStored,
 } from "../src/lib/store-transfer";
 import { blobToBytes, buildChunkAAD, packFrame, FileMetadata } from "../src/lib/chunker";
 import {
@@ -304,6 +305,53 @@ describe("store-and-forward round trip", () => {
     // fails to save). Reads stay idempotent so they can retry.
     expect(burn).toBe(true);
     expect(slots.has(id)).toBe(true);
+  });
+
+  it("previews names and sizes without downloading or burning", async () => {
+    const slots = installFetchMock();
+    const files = [
+      new File([randomBytes(1200) as BlobPart], "contract.pdf", { type: "application/pdf" }),
+      new File([randomBytes(40) as BlobPart], "note.txt", { type: "text/plain" }),
+    ];
+    const { id } = await uploadStored({
+      files,
+      linkSecret: "preview-secret",
+      salt: randomBytes(16),
+      passphrase: "open sesame",
+      burn: true,
+      onProgress: () => {},
+    });
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockClear();
+
+    const preview = await previewStored(id, "preview-secret", "open sesame");
+    expect(preview.files).toEqual([
+      { name: "contract.pdf", size: 1200, mime: "application/pdf" },
+      { name: "note.txt", size: 40, mime: "text/plain" },
+    ]);
+    expect(preview.totalBytes).toBe(1240);
+    expect(preview.burn).toBe(true);
+    // Only the manifest was read: no blob download, and the copy is still there.
+    const urls = fetchMock.mock.calls.map((c) => String(c[0]));
+    expect(urls.every((u) => u.endsWith("/meta"))).toBe(true);
+    expect(slots.has(id)).toBe(true);
+
+    await expect(previewStored(id, "preview-secret", "wrong")).rejects.toThrow(/decrypt/i);
+  });
+
+  it("stops an in-memory download when the recipient cancels", async () => {
+    installFetchMock();
+    const { id } = await uploadStored({
+      files: [new File([randomBytes(5000) as BlobPart], "big.bin")],
+      linkSecret: "cancel-secret",
+      salt: randomBytes(16),
+      onProgress: () => {},
+    });
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      downloadStored({ id, linkSecret: "cancel-secret", onProgress: () => {}, signal: controller.signal }),
+    ).rejects.toThrow("cancelled");
   });
 
   it("burnStored deletes the slot once the recipient confirms a save", async () => {

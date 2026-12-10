@@ -86,3 +86,10 @@ export async function fetchIceServers(roomId?: string | null): Promise<RTCIceSer
 
 /** Invite link expiry shown in the UI (mirrors backend ROOM_TTL_SECONDS). */
 export const INVITE_TTL_SECONDS = 10 * 60;
+
+/**
+ * How long a Send for later copy stays on the server (mirrors the Worker's
+ * STORE_TTL_SECONDS). Fixed server-side, so the UI states it rather than
+ * offering a choice.
+ */
+export const STORE_TTL_SECONDS = 24 * 60 * 60;

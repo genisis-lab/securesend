@@ -9,6 +9,10 @@ import {
   isVideo,
   shareFile,
 } from "../lib/download";
+import { CheckCircle } from "@phosphor-icons/react/CheckCircle";
+import { DownloadSimple } from "@phosphor-icons/react/DownloadSimple";
+import { Image as ImageIcon } from "@phosphor-icons/react/Image";
+import { AppIcon } from "./AppIcon";
 
 interface Props {
   item: ReceivedItem;
@@ -17,13 +21,18 @@ interface Props {
   /** Called when the user actually saves/shares the item (confirms possession,
    *  which fires any deferred burn-after-download). */
   onSaved?: () => void;
+  /**
+   * Whether this item's save button is the screen's main action. With several
+   * items, "Download all" is the main action and per-item saves are secondary.
+   */
+  primary?: boolean;
 }
 
 const TEXT_PREVIEW_LIMIT = 4000;
 
 /** A single received item. Streamed-to-disk items (no in-memory blob) show a
  *  simple confirmation; everything else gets the full preview/share/download. */
-export function ReceivedFileItem({ item, autoSave, onSaved }: Props) {
+export function ReceivedFileItem({ item, autoSave, onSaved, primary = true }: Props) {
   if (item.blob === null) {
     return (
       <div className="received">
@@ -33,13 +42,22 @@ export function ReceivedFileItem({ item, autoSave, onSaved }: Props) {
             <div className="file-pill__size">{formatBytes(item.meta.size)}</div>
           </div>
         </div>
-        <p className="card__hint u-mt-8 u-center">
-          ✅ Saved straight to the location you chose.
+        <p className="card__hint u-mt-8 icon-line">
+          <AppIcon icon={CheckCircle} size={17} weight="fill" />
+          Saved straight to the location you chose.
         </p>
       </div>
     );
   }
-  return <ReceivedFileBody blob={item.blob} meta={item.meta} autoSave={autoSave && !item.diskBacked} onSaved={onSaved} />;
+  return (
+    <ReceivedFileBody
+      blob={item.blob}
+      meta={item.meta}
+      autoSave={autoSave && !item.diskBacked}
+      onSaved={onSaved}
+      primary={primary}
+    />
+  );
 }
 
 /** Body for items that have an in-memory blob (preview / share / download). */
@@ -48,11 +66,13 @@ function ReceivedFileBody({
   meta,
   autoSave,
   onSaved,
+  primary,
 }: {
   blob: Blob;
   meta: ReceivedItem["meta"];
   autoSave: boolean;
   onSaved?: () => void;
+  primary: boolean;
 }) {
   const [saveHint, setSaveHint] = useState<string | null>(null);
   const [textBody, setTextBody] = useState<string | null>(null);
@@ -158,16 +178,20 @@ function ReceivedFileBody({
       )}
 
       {(image || video) && shareable && (
-        <button className="btn btn--block u-mt-10" onClick={handleShare}>
-          📸 Save to Photos
+        <button
+          className={`btn btn--block u-mt-10 ${primary ? "" : "btn--ghost"}`}
+          onClick={handleShare}
+        >
+          <AppIcon icon={ImageIcon} size={18} weight="bold" /> Save to Photos
         </button>
       )}
 
       <button
-        className={`btn btn--block u-mt-10 ${(image || video) && shareable ? "btn--ghost" : ""}`}
+        className={`btn btn--block u-mt-10 ${primary && !((image || video) && shareable) ? "" : "btn--ghost"}`}
         onClick={handleDownload}
       >
-        ⬇ {large ? "Save to Files" : (image || video) && shareable ? "Save to Files instead" : "Save file"}
+        <AppIcon icon={DownloadSimple} size={18} weight="bold" />
+        {large ? "Save to Files" : (image || video) && shareable ? "Save to Files instead" : "Save file"}
       </button>
 
       {saveHint && (
