@@ -42,8 +42,7 @@ export function PasteLink({ onOpen }: Props) {
         <div>
           <h2 className="card__title">Have an invite link?</h2>
           <p className="card__hint">
-            Paste a SecureSend link below to connect to the sender and download
-            their file. The transfer is end-to-end encrypted and peer-to-peer.
+            Paste a SecureSend link here to receive the files.
           </p>
         </div>
       </div>

@@ -1,18 +1,22 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { SessionState } from "../lib/session";
 import { FileDropzone } from "./FileDropzone";
 import { InviteLink } from "./InviteLink";
 import { TransferProgressView } from "./TransferProgress";
 import { ConnectionBadge } from "./ConnectionBadge";
+import { SafetyCode } from "./SafetyCode";
+import { PassphraseInput } from "./PassphraseInput";
 import { formatBytes, formatEta } from "../lib/format";
 import { textToFile, LARGE_FILE_WARN_BYTES } from "../lib/download";
+import { STORE_TTL_SECONDS } from "../lib/config";
 import { Archive } from "@phosphor-icons/react/Archive";
+import { ArrowsClockwise } from "@phosphor-icons/react/ArrowsClockwise";
 import { CheckCircle } from "@phosphor-icons/react/CheckCircle";
+import { Files } from "@phosphor-icons/react/Files";
 import { Lightning } from "@phosphor-icons/react/Lightning";
 import { LockKey } from "@phosphor-icons/react/LockKey";
 import { NotePencil } from "@phosphor-icons/react/NotePencil";
 import { Paperclip } from "@phosphor-icons/react/Paperclip";
-import { Package } from "@phosphor-icons/react/Package";
 import { Warning } from "@phosphor-icons/react/Warning";
 import { AppIcon } from "./AppIcon";
 
@@ -49,9 +53,20 @@ const EXPIRY_OPTIONS: { label: string; seconds: number }[] = [
   { label: "24 hours", seconds: 24 * 60 * 60 },
 ];
 const DEFAULT_EXPIRY_SECONDS = 10 * 60;
+const STORE_TTL_HOURS = Math.round(STORE_TTL_SECONDS / 3600);
 const ESTIMATED_UPLOAD_BYTES_PER_SECOND = 1_250_000; // 10 Mbps
 
 type Mode = "files" | "text";
+
+/** What the sender is sending, captured when the invite is created. */
+interface SendSummary {
+  /** "2 files", "report.pdf", "A text message"… */
+  label: string;
+  /** Used in headings: "2 files", "your file", "your message". */
+  noun: string;
+  totalBytes: number;
+  names: string[];
+}
 
 const PASSPHRASE_WORDS = [
   "anchor",
@@ -100,6 +115,8 @@ export function SenderPanel({
   const [burnAfter, setBurnAfter] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [fileNote, setFileNote] = useState("");
+  const [summary, setSummary] = useState<SendSummary | null>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
 
   // When content is shared into the app after mount, drop it into the right tab.
   useEffect(() => {
@@ -177,6 +194,7 @@ export function SenderPanel({
     setFiles([]);
     setText("");
     setFileNote("");
+    setSummary(null);
     onReset();
   };
 
@@ -189,6 +207,7 @@ export function SenderPanel({
           ? [...files, textToFile(note)]
           : files;
     if (payload.length === 0) return;
+    setSummary(summarize(payload, mode === "text", !!note));
     onStart(
       payload,
       usePassphrase ? passphrase : undefined,
@@ -197,9 +216,14 @@ export function SenderPanel({
       deliveryMode === "store" ? burnAfter : false,
     );
     // The form can extend well below the fold. Once it turns into upload or
-    // invite details, return the viewport to that status instead of leaving
-    // the user stranded near the footer (especially noticeable in Safari).
-    window.scrollTo({ top: 0, left: 0, behavior: "smooth" });
+    // invite details, bring the top of this panel (heading, then the link)
+    // back into view instead of leaving the user near the footer. Scrolling
+    // to the panel rather than the page top matters on phones, where the
+    // page top is the masthead and the link would sit below the fold.
+    const card = cardRef.current;
+    if (card && card.getBoundingClientRect().top < 0) {
+      card.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
   };
 
   const canCreate =
@@ -217,35 +241,38 @@ export function SenderPanel({
   // ---- Store-and-forward: uploaded, ready to share (sender can leave) ----
   if (phase === "stored" && state?.inviteUrl) {
     return (
-      <div className="card">
-        <div className="success-icon"><AppIcon icon={Package} size={42} weight="duotone" /></div>
-        <h2 className="card__title u-center">
-          Ready to share
-        </h2>
-        <p className="card__hint u-center">
+      <div className="card" ref={cardRef}>
+        <h2 className="card__title">Share this link</h2>
+        <SummaryLine summary={summary} />
+        <InviteLink
+          url={state.inviteUrl}
+          expiresAt={state.expiresAt ?? null}
+          hasPassphrase={state.requiresPassphrase}
+        />
+        <p className="card__hint u-mt-14">
           Your {state.itemCount > 1 ? `${state.itemCount} files are` : "file is"}{" "}
-          encrypted and stored. Send this link — your recipient can download it
-          anytime before it expires. <strong>You can close this tab now.</strong>
+          encrypted and stored. Your recipient can download{" "}
+          {state.itemCount > 1 ? "them" : "it"} any time before the link expires.{" "}
+          <strong>You can close this tab now.</strong>
         </p>
-        <div className="audit-panel u-mt-14">
+        <div className="audit-panel">
           <div className="audit-panel__row">
             <strong>Delivery receipt</strong>
             <span>Upload complete. Download confirmation happens on the recipient's device.</span>
           </div>
           <div className="audit-panel__row">
-            <strong>Stored mode</strong>
+            <strong>Stored copy</strong>
             <span>
               {burnAfter
-                ? "Burn after download is on. The copy is deleted once your recipient confirms they saved it, or at expiry."
-                : "Auto-delete at expiry."}
+                ? `Deleted once your recipient confirms they saved it, or after ${STORE_TTL_HOURS} hours.`
+                : `Deleted automatically after ${STORE_TTL_HOURS} hours.`}
             </span>
           </div>
         </div>
-        <InviteLink url={state.inviteUrl} expiresAt={state.expiresAt ?? null} />
         {onDeleteStored && (
           <>
             <button
-              className="btn btn--ghost btn--block u-mt-14"
+              className="btn btn--ghost btn--block u-mt-18"
               onClick={async () => {
                 if (deleting) return;
                 setDeleting(true);
@@ -260,14 +287,14 @@ export function SenderPanel({
             >
               {deleting ? "Deleting…" : "Delete stored copy now"}
             </button>
-            <p className="card__hint u-center u-mt-6">
-              Changed your mind or sent it to the wrong person? Delete it now. This
-              only works from this tab.
+            <p className="card__hint u-mt-6">
+              Sent it to the wrong person? Delete it now. This only works from
+              this tab.
             </p>
           </>
         )}
         {state.error && (
-          <p className="error-text u-center" role="alert">
+          <p className="error-text" role="alert">
             {state.error}
           </p>
         )}
@@ -281,7 +308,7 @@ export function SenderPanel({
   // ---- Store-and-forward: sender deleted the stored copy ----
   if (phase === "deleted") {
     return (
-      <div className="card">
+      <div className="card" ref={cardRef}>
         <h2 className="card__title u-center">Stored copy deleted</h2>
         <p className="card__hint u-center">
           The encrypted copy was removed from the server. The link no longer
@@ -298,7 +325,7 @@ export function SenderPanel({
   if (phase === "complete" && state?.role === "initiator") {
     const count = state.itemCount;
     return (
-      <div className="card">
+      <div className="card" ref={cardRef}>
         <div className="success-icon"><AppIcon icon={CheckCircle} size={44} weight="duotone" /></div>
         <h2 className="card__title u-center">
           {state.delivered ? "Delivered securely" : "Sent securely"}
@@ -318,7 +345,8 @@ export function SenderPanel({
             <span>Live peer-to-peer</span>
           </div>
         </div>
-        <button className="btn btn--block" onClick={resetLocal}>
+        <SafetyCode code={state.fingerprint} peer="recipient" />
+        <button className="btn btn--block u-mt-18" onClick={resetLocal}>
           Send something else
         </button>
       </div>
@@ -341,7 +369,7 @@ export function SenderPanel({
             ? "Transfer cancelled"
             : "Something went wrong";
     return (
-      <div className="card">
+      <div className="card" ref={cardRef}>
         <h2 className="card__title">{title}</h2>
         <p className={phase === "cancelled" ? "card__hint" : "error-text"} role="alert">
           {phase === "cancelled"
@@ -358,15 +386,18 @@ export function SenderPanel({
     );
   }
 
+  const heading = !started
+    ? "Send files or text"
+    : phase === "transferring"
+      ? `Sending ${summary?.noun ?? "your files"}`
+      : phase === "uploading"
+        ? `Uploading ${summary?.noun ?? "your files"}`
+        : "Share this link";
+
   return (
-    <div className="card">
-      <h2 className="card__title">Send files or text</h2>
-      <p className="card__hint">
-        Everything is encrypted in your browser before it leaves your device.
-        By default it's sent live between browsers and SecureSend doesn't store a
-        copy — or choose <strong>Send for later</strong> below to keep an encrypted
-        copy available for your recipient.
-      </p>
+    <div className="card" ref={cardRef}>
+      <h2 className="card__title">{heading}</h2>
+      {started && <SummaryLine summary={summary} />}
 
       {!started && (
         <div className="tabs" role="tablist">
@@ -520,58 +551,73 @@ export function SenderPanel({
             </button>
           </div>
 
-          <label className="label" htmlFor="expiry-select">
-            {deliveryMode === "store" ? "Stored copy expires after" : "Invite link expires after"}
-          </label>
-          <select
-            id="expiry-select"
-            className="input"
-            value={expirySeconds}
-            onChange={(e) => setExpirySeconds(Number(e.target.value))}
-            disabled={deliveryMode === "store"}
-          >
-            {EXPIRY_OPTIONS.map((opt) => (
-              <option key={opt.seconds} value={opt.seconds}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-          {deliveryMode === "store" && (
-            <p className="card__hint u-mt-6">
-              Stored transfers expire automatically (typically 24 hours), then
-              the encrypted copy is permanently deleted.
-            </p>
+          {deliveryMode === "store" ? (
+            <>
+              <div className="label">Stored copy</div>
+              <p className="field-note">
+                Expires after {STORE_TTL_HOURS} hours, then the encrypted copy is
+                permanently deleted.
+              </p>
+            </>
+          ) : (
+            <>
+              <label className="label" htmlFor="expiry-select">
+                Invite link expires after
+              </label>
+              <select
+                id="expiry-select"
+                className="input"
+                value={expirySeconds}
+                onChange={(e) => setExpirySeconds(Number(e.target.value))}
+              >
+                {EXPIRY_OPTIONS.map((opt) => (
+                  <option key={opt.seconds} value={opt.seconds}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </>
           )}
 
+          <div className="label">Options</div>
           {deliveryMode === "store" && (
-            <label className="label">
-              <input className="u-mr-8"
+            <label className="check">
+              <input
                 type="checkbox"
                 checked={burnAfter}
                 onChange={(e) => setBurnAfter(e.target.checked)}
               />
-              Burn after download: delete the stored copy once your recipient
-              confirms they saved it. Until then, anyone with the full link can
-              still download it.
+              <span>
+                <span className="check__title">Burn after download</span>
+                <span className="check__desc">
+                  Delete the stored copy once your recipient confirms they saved
+                  it. Until then, anyone with the full link can still download it.
+                </span>
+              </span>
             </label>
           )}
 
-          <label className="label">
-            <input className="u-mr-8"
+          <label className="check">
+            <input
               type="checkbox"
               checked={usePassphrase}
               onChange={(e) => setUsePassphrase(e.target.checked)}
             />
-            Protect with a passphrase (recommended)
+            <span>
+              <span className="check__title">Protect with a passphrase (recommended)</span>
+              <span className="check__desc">
+                Your recipient needs the link and the passphrase. Send the
+                passphrase separately, for example by phone.
+              </span>
+            </span>
           </label>
           {usePassphrase && (
             <>
-              <input
-                className="input"
-                type="password"
-                placeholder="Shared passphrase (tell your recipient out-of-band)"
+              <PassphraseInput
+                id="send-passphrase"
                 value={passphrase}
-                onChange={(e) => setPassphrase(e.target.value)}
+                onChange={setPassphrase}
+                placeholder="At least 4 characters"
                 autoComplete="new-password"
               />
               <div className="row row--wrap u-mt-8">
@@ -609,7 +655,7 @@ export function SenderPanel({
               </div>
               <div className="audit-panel__row">
                 <strong>Expiry</strong>
-                <span>{deliveryMode === "store" ? "Stored copy expires automatically" : EXPIRY_OPTIONS.find((opt) => opt.seconds === expirySeconds)?.label}</span>
+                <span>{deliveryMode === "store" ? `Stored copy deleted after ${STORE_TTL_HOURS} hours` : EXPIRY_OPTIONS.find((opt) => opt.seconds === expirySeconds)?.label}</span>
               </div>
             </div>
           </details>
@@ -630,16 +676,12 @@ export function SenderPanel({
         state?.inviteUrl &&
         phase !== "transferring" && (
           <>
-            <InviteLink url={state.inviteUrl} expiresAt={state.expiresAt ?? null} />
-            {state.fingerprint && (
-              <p className="card__hint u-mt-14">
-                Your safety code:{" "}
-                <span className="fingerprint">{state.fingerprint}</span>
-                <br />
-                For maximum security, compare this with your recipient over a
-                trusted channel — it should match exactly.
-              </p>
-            )}
+            <InviteLink
+              url={state.inviteUrl}
+              expiresAt={state.expiresAt ?? null}
+              hasPassphrase={state.requiresPassphrase}
+            />
+            <SafetyCode code={state.fingerprint} peer="recipient" />
             <div className="status u-mt-14" role="status" aria-live="polite">
               <span className="dot dot--live" /> {statusText}
             </div>
@@ -653,10 +695,11 @@ export function SenderPanel({
             progress={state?.progress ?? null}
             label="Encrypting & sending…"
           />
+          <SafetyCode code={state?.fingerprint ?? null} peer="recipient" />
           <ConnectionBadge type={state?.connectionType ?? null} />
           {state?.recoveringConnection && (
             <div className="warn" role="status">
-              <span>↻</span>
+              <AppIcon icon={ArrowsClockwise} />
               <span>
                 Connection health: recovering. Keep both tabs open; SecureSend
                 will retry the route automatically.
@@ -664,7 +707,7 @@ export function SenderPanel({
             </div>
           )}
           <button
-            className="btn btn--danger btn--block u-mt-16"
+            className="btn btn--danger-outline btn--block u-mt-18"
             onClick={onCancel}
           >
             Cancel transfer
@@ -684,7 +727,7 @@ export function SenderPanel({
             tab open until the share link appears.
           </p>
           <button
-            className="btn btn--danger btn--block u-mt-16"
+            className="btn btn--danger-outline btn--block u-mt-18"
             onClick={onCancel}
           >
             Cancel upload
@@ -734,4 +777,52 @@ function describePassphrase(passphrase: string): string {
   if (passphrase.length >= 10) return "good";
   if (passphrase.length >= 4) return "okay";
   return "too short";
+}
+
+/** Summarize what's being sent for the invite and progress screens. */
+function summarize(payload: File[], isText: boolean, hasNote: boolean): SendSummary {
+  const totalBytes = payload.reduce((n, f) => n + f.size, 0);
+  if (isText) {
+    return { label: "A text message", noun: "your message", totalBytes, names: [] };
+  }
+  const fileCount = hasNote ? payload.length - 1 : payload.length;
+  const names = payload.map((f, i) => (hasNote && i === payload.length - 1 ? "Your message" : f.name));
+  if (fileCount === 1 && !hasNote) {
+    return { label: payload[0].name, noun: "your file", totalBytes, names };
+  }
+  const files = `${fileCount} file${fileCount === 1 ? "" : "s"}`;
+  return {
+    label: hasNote ? `${files} and a message` : files,
+    noun: files,
+    totalBytes,
+    names,
+  };
+}
+
+/** One line saying what's being sent; with several items, names expand. */
+function SummaryLine({ summary }: { summary: SendSummary | null }) {
+  if (!summary) return null;
+  const text = `${summary.label} · ${formatBytes(summary.totalBytes)}`;
+  if (summary.names.length <= 1) {
+    return (
+      <p className="send-summary">
+        <AppIcon icon={Files} size={17} />
+        <span>{text}</span>
+      </p>
+    );
+  }
+  return (
+    <details className="send-summary send-summary--list">
+      <summary>
+        <AppIcon icon={Files} size={17} />
+        <span>{text}</span>
+        <span className="send-summary__toggle" aria-hidden />
+      </summary>
+      <ul>
+        {summary.names.map((name, i) => (
+          <li key={`${name}:${i}`}>{name}</li>
+        ))}
+      </ul>
+    </details>
+  );
 }

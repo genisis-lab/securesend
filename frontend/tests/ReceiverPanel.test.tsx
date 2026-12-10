@@ -199,4 +199,161 @@ describe("<ReceiverPanel>", () => {
 
     expect(container.textContent).not.toContain("Download all");
   });
+
+  it("shows what's in a stored transfer before downloading it", async () => {
+    const onStoreJoin = vi.fn();
+    const onStorePreview = vi.fn(async () => ({
+      files: [
+        { name: "contract.pdf", size: 90_000, mime: "application/pdf" },
+        { name: "photo.jpg", size: 2_000, mime: "image/jpeg" },
+      ],
+      totalBytes: 92_000,
+      burn: true,
+    }));
+    await act(async () => {
+      root.render(
+        <ReceiverPanel
+          {...baseProps}
+          mode="store"
+          state={null}
+          onStoreJoin={onStoreJoin}
+          onStorePreview={onStorePreview}
+        />,
+      );
+    });
+    expect(onStorePreview).toHaveBeenCalledWith("room", "secret", undefined);
+    expect(onStoreJoin).not.toHaveBeenCalled();
+    expect(container.querySelector("h2")?.textContent).toBe("2 files are waiting for you");
+    expect(container.textContent).toContain("contract.pdf");
+    expect(container.textContent).toContain("This link works once");
+
+    const download = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent === "Download files",
+    )!;
+    act(() => download.click());
+    expect(onStoreJoin).toHaveBeenCalledWith("room", "secret", undefined);
+  });
+
+  it("unlocks a passphrase-protected stored transfer and explains a wrong passphrase", async () => {
+    const onStorePreview = vi.fn(async (_id: string, _secret: string, pass?: string) => {
+      if (pass !== "right-pass") {
+        throw new Error("Couldn't decrypt this transfer. The link may be incomplete or the passphrase is wrong.");
+      }
+      return {
+        files: [{ name: "a.txt", size: 5, mime: "text/plain" }],
+        totalBytes: 5,
+        burn: false,
+      };
+    });
+    const onStoreJoin = vi.fn();
+    render(
+      <ReceiverPanel
+        {...baseProps}
+        mode="store"
+        requiresPassphrase
+        state={null}
+        onStoreJoin={onStoreJoin}
+        onStorePreview={onStorePreview}
+      />,
+    );
+    // Nothing is fetched until the passphrase is entered.
+    expect(onStorePreview).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("At least 4 characters");
+
+    const input = container.querySelector("#receive-passphrase") as HTMLInputElement;
+    const unlock = () =>
+      [...container.querySelectorAll("button")].find((b) => b.textContent === "Unlock")!;
+    expect(unlock().disabled).toBe(true);
+
+    const type = (value: string) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      act(() => {
+        setter?.call(input, value);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+
+    // The show/hide toggle reveals what was typed.
+    expect(input.type).toBe("password");
+    act(() => (container.querySelector(".passphrase-field__toggle") as HTMLButtonElement).click());
+    expect(input.type).toBe("text");
+
+    type("wrong-pass");
+    await act(async () => unlock().click());
+    expect(container.textContent).toContain("That passphrase didn't unlock this transfer");
+
+    type("right-pass");
+    await act(async () => unlock().click());
+    expect(container.querySelector("h2")?.textContent).toBe("A file is waiting for you");
+    act(() =>
+      [...container.querySelectorAll("button")]
+        .find((b) => b.textContent === "Download file")!
+        .click(),
+    );
+    expect(onStoreJoin).toHaveBeenCalledWith("room", "secret", "right-pass");
+  });
+
+  it("shows a neutral screen for a link that expired or never existed", async () => {
+    const onReset = vi.fn();
+    await act(async () => {
+      root.render(
+        <ReceiverPanel
+          {...baseProps}
+          mode="store"
+          state={null}
+          onReset={onReset}
+          onStorePreview={async () => {
+            throw new Error("This transfer no longer exists.");
+          }}
+        />,
+      );
+    });
+    expect(container.querySelector("h2")?.textContent).toBe("This link isn't available");
+    expect(container.querySelector(".error-text")).toBeNull();
+
+    render(<ReceiverPanel {...baseProps} state={{ ...completeState([]), phase: "expired" }} />);
+    expect(container.textContent).toContain("expired or isn't valid");
+  });
+
+  it("lets the recipient cancel and keeps the safety code visible while receiving", () => {
+    const onCancel = vi.fn();
+    render(
+      <ReceiverPanel
+        {...baseProps}
+        onCancel={onCancel}
+        state={{ ...completeState([]), phase: "transferring", fingerprint: "ABCD 1234", itemCount: 2 }}
+      />,
+    );
+    expect(container.querySelector("h2")?.textContent).toBe("Receiving 2 files");
+    expect(container.querySelector(".fingerprint")?.textContent).toBe("ABCD 1234");
+    const cancel = [...container.querySelectorAll("button")].find((b) => b.textContent === "Cancel")!;
+    act(() => cancel.click());
+    expect(onCancel).toHaveBeenCalledTimes(1);
+
+    render(<ReceiverPanel {...baseProps} state={{ ...completeState([]), phase: "cancelled" }} />);
+    expect(container.textContent).toContain("You stopped this transfer");
+  });
+
+  it("makes Download all the one primary action when several files arrive", () => {
+    render(
+      <ReceiverPanel
+        {...baseProps}
+        state={completeState([
+          {
+            blob: new Blob(["one"], { type: "application/octet-stream" }),
+            meta: { name: "one.bin", size: 3, mime: "application/octet-stream", transferId: "a" },
+          },
+          {
+            blob: new Blob(["two"], { type: "application/octet-stream" }),
+            meta: { name: "two.bin", size: 3, mime: "application/octet-stream", transferId: "b" },
+          },
+        ] as any)}
+      />,
+    );
+    const buttons = [...container.querySelectorAll("button")];
+    const primary = buttons.filter(
+      (b) => b.classList.contains("btn") && !b.classList.contains("btn--ghost"),
+    );
+    expect(primary.map((b) => b.textContent)).toEqual(["Download all (2)"]);
+  });
 });

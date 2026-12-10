@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ManualGuide } from "../lib/platform";
 import { ArrowDown } from "@phosphor-icons/react/ArrowDown";
 import { DeviceMobile } from "@phosphor-icons/react/DeviceMobile";
@@ -46,10 +46,14 @@ export function InstallPrompt({
   onDismiss,
 }: Props) {
   const [showSteps, setShowSteps] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
 
-  // When the user asked to install but there's no native prompt, open the steps.
+  // When the user asked to install but there's no native prompt, open the
+  // steps and bring them into view (the banner sits below the main panel).
   useEffect(() => {
-    if (autoExpandSteps) setShowSteps(true);
+    if (!autoExpandSteps) return;
+    setShowSteps(true);
+    rootRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
   }, [autoExpandSteps]);
 
   if (!visible) return null;
@@ -59,7 +63,12 @@ export function InstallPrompt({
     : "Install SecureSend for quick, full-screen access — it works like a native app.";
 
   return (
-    <div className="install-banner install-banner--column" role="region" aria-label="Install SecureSend">
+    <div
+      ref={rootRef}
+      className="install-banner install-banner--column"
+      role="region"
+      aria-label="Install SecureSend"
+    >
       <div className="install-banner__row">
         <span className="install-banner__message">
           <AppIcon icon={DeviceMobile} size={20} weight="duotone" />
@@ -67,12 +76,12 @@ export function InstallPrompt({
         </span>
         <div className="row u-gap-8">
           {canPromptInstall ? (
-            <button className="btn" onClick={onInstall}>
+            <button className="btn btn--ghost" onClick={onInstall}>
               <AppIcon icon={ArrowDown} size={17} weight="bold" />
               <span>Install</span>
             </button>
           ) : manualGuide ? (
-            <button className="btn" onClick={() => setShowSteps((v) => !v)}>
+            <button className="btn btn--ghost" onClick={() => setShowSteps((v) => !v)}>
               How to install
             </button>
           ) : null}

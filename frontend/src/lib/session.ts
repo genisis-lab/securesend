@@ -42,6 +42,7 @@ import {
   burnStored,
   deleteStored,
   uploadStored,
+  CANCELLED,
 } from "./store-transfer";
 
 /**
@@ -190,6 +191,8 @@ export class TransferSession {
   private liveSinkInfo: { name: string; size: number; mime: string } | null = null;
   /** Aborts an in-progress store upload when the user cancels. */
   private uploadAbort: AbortController | null = null;
+  /** Aborts an in-progress store download when the recipient cancels. */
+  private downloadAbort: AbortController | null = null;
   private sender: FileSender | null = null;
   private receiver: FileReceiver | null = null;
   private peerPublicRaw: Uint8Array | null = null;
@@ -390,17 +393,20 @@ export class TransferSession {
 
       // Prefer streaming-to-disk for large single-file transfers when supported.
       const streamable = await canStreamStored(storeId, linkSecret, this.passphrase);
+      if (this.state.phase === "cancelled") return;
       if (streamable) {
         // Wait for a user gesture; the picker can't open automatically.
         this.patch({ phase: "ready-to-save", canStreamToDisk: true });
         return;
       }
 
+      this.downloadAbort = new AbortController();
       const result = await downloadStored({
         id: storeId,
         linkSecret,
         passphrase: this.passphrase,
         onProgress: (p) => this.patch({ progress: p }),
+        signal: this.downloadAbort.signal,
       });
       // Defer burn-after-download until the user confirms a save (see
       // confirmSaved). In an in-app browser the decrypt can succeed but the
@@ -412,6 +418,7 @@ export class TransferSession {
         burnPending: result.burn,
       });
     } catch (err) {
+      if (this.isCancelled(err)) return;
       this.fail(err);
     }
   }
@@ -424,11 +431,13 @@ export class TransferSession {
     if (!this.storeId || !this.linkSecret) return;
     try {
       this.patch({ phase: "downloading" });
+      this.downloadAbort = new AbortController();
       const result = await downloadStoredToDisk({
         id: this.storeId,
         linkSecret: this.linkSecret,
         passphrase: this.passphrase,
         onProgress: (p) => this.patch({ progress: p }),
+        signal: this.downloadAbort.signal,
       });
       this.patch({ phase: "complete", savedToDisk: result.savedToDisk });
     } catch (err) {
@@ -437,6 +446,7 @@ export class TransferSession {
         this.patch({ phase: "ready-to-save" });
         return;
       }
+      if (this.isCancelled(err)) return;
       this.fail(err);
     }
   }
@@ -844,9 +854,10 @@ export class TransferSession {
     } catch {
       /* ignore */
     }
-    // Abort an in-flight store-and-forward upload, if any.
+    // Abort an in-flight store-and-forward upload or download, if any.
     try {
       this.uploadAbort?.abort();
+      this.downloadAbort?.abort();
     } catch {
       /* ignore */
     }
@@ -928,8 +939,18 @@ export class TransferSession {
     this.linkSecret = undefined;
   }
 
+  /** A store download the user stopped: cancel() already set the phase. */
+  private isCancelled(err: unknown): boolean {
+    return (
+      this.state.phase === "cancelled" &&
+      err instanceof Error &&
+      err.message === CANCELLED
+    );
+  }
+
   /** Explicit teardown for component unmount / cancel. */
   destroy(): void {
+    this.downloadAbort?.abort();
     void this.receiver?.dispose();
     this.cleanupAfterTransfer();
     try {

@@ -1,9 +1,20 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { SessionState } from "../lib/session";
 import { saveAllAsZip } from "../lib/download";
+import { formatBytes } from "../lib/format";
+import type { StoredPreview } from "../lib/store-transfer";
 import { TransferProgressView } from "./TransferProgress";
 import { ReceivedFileItem } from "./ReceivedFileItem";
 import { ConnectionBadge } from "./ConnectionBadge";
+import { SafetyCode } from "./SafetyCode";
+import { PassphraseInput } from "./PassphraseInput";
+import { CheckCircle } from "@phosphor-icons/react/CheckCircle";
+import { DownloadSimple } from "@phosphor-icons/react/DownloadSimple";
+import { FileText } from "@phosphor-icons/react/FileText";
+import { Fire } from "@phosphor-icons/react/Fire";
+import { LinkBreak } from "@phosphor-icons/react/LinkBreak";
+import { Tray } from "@phosphor-icons/react/Tray";
+import { AppIcon } from "./AppIcon";
 
 interface Props {
   state: SessionState | null;
@@ -13,6 +24,15 @@ interface Props {
   requiresPassphrase: boolean;
   onJoin: (roomId: string, linkSecret?: string, passphrase?: string) => void;
   onStoreJoin: (storeId: string, linkSecret?: string, passphrase?: string) => void;
+  /**
+   * Store mode: decrypt only the manifest, so the recipient sees file names
+   * and sizes before downloading. Read-only; never burns the transfer.
+   */
+  onStorePreview?: (
+    storeId: string,
+    linkSecret: string,
+    passphrase?: string,
+  ) => Promise<StoredPreview>;
   onDownloadToDisk: () => void;
   /** Live mode: pick a save location to stream a large file straight to disk. */
   onChooseLiveSave?: () => void;
@@ -20,8 +40,18 @@ interface Props {
   onSkipLiveSave?: () => void;
   /** Called when the recipient confirms a save (fires deferred burn-after-download). */
   onSaved?: () => void;
+  /** Stop a transfer in progress. Falls back to onReset when not provided. */
+  onCancel?: () => void;
   onReset: () => void;
 }
+
+type PreviewState =
+  | { status: "idle" }
+  | { status: "loading" }
+  | { status: "ready"; preview: StoredPreview; passphrase?: string }
+  | { status: "error"; message: string };
+
+const MIN_PASSPHRASE = 4;
 
 /** The "receive" flow: join room -> exchange keys -> receive -> save. */
 export function ReceiverPanel({
@@ -32,21 +62,48 @@ export function ReceiverPanel({
   requiresPassphrase,
   onJoin,
   onStoreJoin,
+  onStorePreview,
   onDownloadToDisk,
   onChooseLiveSave,
   onSkipLiveSave,
   onSaved,
+  onCancel,
   onReset,
 }: Props) {
   const [passphrase, setPassphrase] = useState("");
   const [joined, setJoined] = useState(false);
   const [bundling, setBundling] = useState(false);
   const [bundleNote, setBundleNote] = useState<string | null>(null);
+  const [preview, setPreview] = useState<PreviewState>({ status: "idle" });
 
   const phase = state?.phase ?? "idle";
   const statusText = useMemo(() => receiverStatus(phase), [phase]);
   const received = state?.receivedFiles ?? [];
   const incompleteInvite = !linkSecret;
+  const usesPreview = mode === "store" && !!onStorePreview && !incompleteInvite;
+
+  const loadPreview = async (pass?: string) => {
+    if (!onStorePreview || !linkSecret) return;
+    setPreview({ status: "loading" });
+    try {
+      const result = await onStorePreview(roomId, linkSecret, pass);
+      setPreview({ status: "ready", preview: result, passphrase: pass });
+    } catch (err) {
+      setPreview({
+        status: "error",
+        message: err instanceof Error ? err.message : "Couldn't open this transfer.",
+      });
+    }
+  };
+
+  // Store links without a passphrase: read the encrypted manifest right away
+  // so the recipient sees what's coming. This is read-only, so link scanners
+  // that run scripts still can't consume or burn the transfer.
+  useEffect(() => {
+    if (!usesPreview || requiresPassphrase) return;
+    void loadPreview();
+    // Runs once per link; loadPreview only reads props listed here.
+  }, [usesPreview, requiresPassphrase, roomId, linkSecret]);
 
   const join = (pass?: string) => {
     if (mode === "store") onStoreJoin(roomId, linkSecret, pass);
@@ -58,9 +115,18 @@ export function ReceiverPanel({
   // (or a burn-after-download copy) before the real recipient arrived.
   const handleJoin = () => {
     if (incompleteInvite) return;
+    if (requiresPassphrase && passphrase.length < MIN_PASSPHRASE) return;
     setJoined(true);
     join(requiresPassphrase ? passphrase : undefined);
   };
+
+  const handleDownloadPreviewed = () => {
+    if (preview.status !== "ready") return;
+    setJoined(true);
+    join(preview.passphrase);
+  };
+
+  const cancel = onCancel ?? onReset;
 
   if (incompleteInvite) {
     return (
@@ -77,13 +143,25 @@ export function ReceiverPanel({
     );
   }
 
+  // A link that expired, was deleted, or never existed. Expected, not a fault,
+  // so it reads as neutral information rather than an error.
+  if (
+    phase === "expired" ||
+    (phase === "error" && isGoneMessage(state?.error)) ||
+    (preview.status === "error" && isGoneMessage(preview.message))
+  ) {
+    return <LinkUnavailable onReset={onReset} />;
+  }
+
   // ---- Ready to save (streaming-to-disk; needs a user gesture) ----
   if (phase === "ready-to-save") {
     // Live mode streams an incoming P2P file; store mode fetches a stored blob.
     const live = mode === "live";
     return (
       <div className="card">
-        <div className="success-icon">⬇️</div>
+        <div className="success-icon">
+          <AppIcon icon={DownloadSimple} size={40} weight="duotone" />
+        </div>
         <h2 className="card__title u-center">
           {live ? "Large file incoming" : "Ready to download"}
         </h2>
@@ -102,7 +180,8 @@ export function ReceiverPanel({
           className="btn btn--block"
           onClick={live ? onChooseLiveSave : onDownloadToDisk}
         >
-          ⬇ Choose location &amp; save
+          <AppIcon icon={DownloadSimple} size={18} weight="bold" /> Choose location
+          &amp; save
         </button>
         {live && onSkipLiveSave && (
           <button
@@ -114,7 +193,7 @@ export function ReceiverPanel({
         )}
         <button
           className="btn btn--ghost btn--block u-mt-10"
-          onClick={onReset}
+          onClick={cancel}
         >
           Cancel
         </button>
@@ -126,14 +205,17 @@ export function ReceiverPanel({
   if (phase === "complete" && state?.savedToDisk) {
     return (
       <div className="card">
-        <div className="success-icon">✅</div>
+        <div className="success-icon">
+          <AppIcon icon={CheckCircle} size={44} weight="duotone" />
+        </div>
         <h2 className="card__title u-center">
           Saved to your device
         </h2>
         <p className="card__hint u-center">
           The file was decrypted and written straight to the location you chose.
         </p>
-        <button className="btn btn--block" onClick={onReset}>
+        {mode === "live" && <SafetyCode code={state.fingerprint} peer="sender" />}
+        <button className="btn btn--block u-mt-18" onClick={onReset}>
           Done
         </button>
       </div>
@@ -173,7 +255,9 @@ export function ReceiverPanel({
 
     return (
       <div className="card">
-        <div className="success-icon">📥</div>
+        <div className="success-icon">
+          <AppIcon icon={Tray} size={42} weight="duotone" />
+        </div>
         <h2 className="card__title u-center">
           {single ? "Received & decrypted" : `${received.length} items received`}
         </h2>
@@ -185,6 +269,7 @@ export function ReceiverPanel({
               disabled={bundling}
               aria-busy={bundling}
             >
+              <AppIcon icon={DownloadSimple} size={18} weight="bold" />
               {bundling ? "Preparing ZIP..." : `Download all (${downloadable.length})`}
             </button>
             {bundleNote && (
@@ -201,11 +286,13 @@ export function ReceiverPanel({
               item={item}
               autoSave={single}
               onSaved={onSaved}
+              primary={!canBundle}
             />
           ))}
         </div>
+        {mode === "live" && <SafetyCode code={state?.fingerprint ?? null} peer="sender" />}
         {state?.burnPending && (
-          <p className="card__hint u-center u-mt-14">
+          <p className="card__hint u-mt-14">
             Save your files first. Tapping Done deletes the stored copy from the
             server, so this link won't work again.
           </p>
@@ -224,31 +311,22 @@ export function ReceiverPanel({
     );
   }
 
-  // ---- Error / expired / peer-left / cancelled ----
-  if (
-    phase === "error" ||
-    phase === "expired" ||
-    phase === "peer-left" ||
-    phase === "cancelled"
-  ) {
+  // ---- Error / peer-left / cancelled ----
+  if (phase === "error" || phase === "peer-left" || phase === "cancelled") {
     const title =
-      phase === "expired"
-        ? "Invite expired"
-        : phase === "peer-left"
-          ? "Sender disconnected"
-          : phase === "cancelled"
-            ? "Transfer cancelled"
-            : "Something went wrong";
+      phase === "peer-left"
+        ? "Sender disconnected"
+        : phase === "cancelled"
+          ? "Transfer cancelled"
+          : "Something went wrong";
     return (
       <div className="card">
         <h2 className="card__title">{title}</h2>
         <p className={phase === "cancelled" ? "card__hint" : "error-text"} role="alert">
           {phase === "cancelled"
-            ? "The sender cancelled this transfer."
+            ? "You stopped this transfer. Open the link again to start over."
             : state?.error ??
-              (phase === "expired"
-                ? "This invite link has expired."
-                : "The sender left before the transfer finished. They may need to create a new invite.")}
+              "The sender left before the transfer finished. They may need to create a new invite."}
         </p>
         <button className="btn btn--block u-mt-16" onClick={onReset}>
           Back to home
@@ -257,81 +335,191 @@ export function ReceiverPanel({
     );
   }
 
+  const receiving = phase === "transferring" || phase === "downloading";
+  const totalItems = state?.progress?.totalItems ?? state?.itemCount ?? 0;
+  const ready = preview.status === "ready" ? preview.preview : null;
+
+  const heading = receiving
+    ? totalItems > 1
+      ? `Receiving ${totalItems} files`
+      : "Receiving your file"
+    : joined
+      ? mode === "store"
+        ? "Getting your files"
+        : "Connecting to the sender"
+      : ready
+        ? ready.files.length > 1
+          ? `${ready.files.length} files are waiting for you`
+          : "A file is waiting for you"
+        : "You've been invited to receive files";
+
+  const passphraseError =
+    preview.status === "error" && requiresPassphrase && /decrypt/i.test(preview.message)
+      ? "That passphrase didn't unlock this transfer. Check it with the sender and try again."
+      : null;
+
   return (
     <div className="card">
-      <h2 className="card__title">You've been invited to receive files</h2>
-      <p className="card__hint">
-        {mode === "store"
-          ? "They'll be downloaded encrypted and decrypted in your browser. Keep this tab open until it finishes."
-          : "They'll be decrypted in your browser after a direct, encrypted peer-to-peer connection is established with the sender. Keep this tab open until it finishes."}
-      </p>
+      <h2 className="card__title">{heading}</h2>
 
-      {!requiresPassphrase && !joined && (
+      {!joined && (
+        <p className="card__hint">
+          {mode === "store"
+            ? "Files are decrypted in your browser, so only you can read them."
+            : "Files come straight from the sender's browser over an encrypted connection and are decrypted on your device. You both need to keep the page open until it finishes."}
+        </p>
+      )}
+
+      {/* Store mode: what's waiting, then an explicit Download. */}
+      {!joined && ready && (
+        <>
+          <ul className="incoming-list" aria-label="Files in this transfer">
+            {ready.files.map((f, i) => (
+              <li className="incoming-list__item" key={`${f.name}:${i}`}>
+                <AppIcon icon={FileText} size={18} />
+                <span className="incoming-list__name">{f.name}</span>
+                <span className="incoming-list__size">{formatBytes(f.size)}</span>
+              </li>
+            ))}
+          </ul>
+          {ready.files.length > 1 && (
+            <p className="field-note">Total {formatBytes(ready.totalBytes)}</p>
+          )}
+          {ready.burn && (
+            <p className="field-note icon-line">
+              <AppIcon icon={Fire} size={16} weight="duotone" />
+              This link works once. The stored copy is deleted after you save
+              your files.
+            </p>
+          )}
+          <button className="btn btn--block u-mt-18" onClick={handleDownloadPreviewed}>
+            <AppIcon icon={DownloadSimple} size={18} weight="bold" />
+            Download {ready.files.length > 1 ? "files" : "file"}
+          </button>
+        </>
+      )}
+
+      {!joined && usesPreview && !requiresPassphrase && preview.status === "loading" && (
+        <div className="status u-mt-14" role="status" aria-live="polite">
+          <span className="dot dot--live" /> Checking the link…
+        </div>
+      )}
+
+      {!joined && usesPreview && !requiresPassphrase && preview.status === "error" && (
+        <>
+          <p className="error-text" role="alert">{preview.message}</p>
+          <button className="btn btn--block u-mt-14" onClick={() => void loadPreview()}>
+            Try again
+          </button>
+        </>
+      )}
+
+      {!requiresPassphrase && !joined && !usesPreview && (
         <button className="btn btn--block u-mt-18" onClick={handleJoin}>
           Receive files
         </button>
       )}
 
-      {requiresPassphrase && !joined && (
+      {requiresPassphrase && !joined && !ready && (
         <>
-          <label className="label">
-            This invite is passphrase-protected. Enter the passphrase the sender
-            shared with you:
+          <label className="label label--sentence" htmlFor="receive-passphrase">
+            Enter the passphrase the sender gave you
           </label>
-          <input
-            className="input"
-            type="password"
-            placeholder="Passphrase"
+          <PassphraseInput
+            id="receive-passphrase"
             value={passphrase}
-            onChange={(e) => setPassphrase(e.target.value)}
-            autoComplete="off"
+            onChange={(v) => {
+              setPassphrase(v);
+              if (preview.status === "error") setPreview({ status: "idle" });
+            }}
+            onEnter={() => {
+              if (passphrase.length < MIN_PASSPHRASE) return;
+              if (usesPreview) void loadPreview(passphrase);
+              else handleJoin();
+            }}
+            describedBy="receive-passphrase-hint"
           />
+          <p
+            id="receive-passphrase-hint"
+            className={passphraseError ? "error-text u-mt-6" : "field-note"}
+            role={passphraseError ? "alert" : undefined}
+          >
+            {passphraseError ??
+              (preview.status === "error"
+                ? preview.message
+                : `This invite is passphrase-protected. At least ${MIN_PASSPHRASE} characters.`)}
+          </p>
           <button
             className="btn btn--block u-mt-18"
-            onClick={handleJoin}
-            disabled={passphrase.length < 4}
+            onClick={() => (usesPreview ? void loadPreview(passphrase) : handleJoin())}
+            disabled={passphrase.length < MIN_PASSPHRASE || preview.status === "loading"}
+            aria-busy={preview.status === "loading"}
           >
-            Join secure transfer
+            {preview.status === "loading"
+              ? "Unlocking…"
+              : usesPreview
+                ? "Unlock"
+                : "Unlock and receive"}
           </button>
         </>
       )}
 
-      {phase === "transferring" || phase === "downloading" ? (
+      {receiving ? (
         <>
           <TransferProgressView
             progress={state?.progress ?? null}
             label={phase === "downloading" ? "Downloading & decrypting…" : "Receiving & decrypting…"}
           />
+          {mode === "live" && (
+            <SafetyCode code={state?.fingerprint ?? null} peer="sender" />
+          )}
           {phase === "transferring" && (
             <ConnectionBadge type={state?.connectionType ?? null} />
           )}
+          <button className="btn btn--danger-outline btn--block u-mt-18" onClick={cancel}>
+            Cancel
+          </button>
         </>
       ) : (
         joined && (
           <>
-            {mode === "live" && state?.fingerprint && (
-              <p className="card__hint u-mt-14">
-                Your safety code:{" "}
-                <span className="fingerprint">{state.fingerprint}</span>
-                <button
-                  className="btn btn--ghost btn--sm u-ml-8"
-                  onClick={() => void navigator.clipboard?.writeText(state.fingerprint ?? "")}
-                >
-                  Copy safety code
-                </button>
-                <br />
-                For maximum security, compare this with the sender over a trusted
-                channel — it should match exactly on both screens.
-              </p>
+            {mode === "live" && (
+              <SafetyCode code={state?.fingerprint ?? null} peer="sender" />
             )}
             <div className="status u-mt-14" role="status" aria-live="polite">
               <span className="dot dot--live" /> {statusText}
             </div>
+            <button className="btn btn--ghost btn--block u-mt-18" onClick={cancel}>
+              Cancel
+            </button>
           </>
         )
       )}
     </div>
   );
+}
+
+/** Neutral screen for a link that expired, was deleted, or never existed. */
+function LinkUnavailable({ onReset }: { onReset: () => void }) {
+  return (
+    <div className="card">
+      <div className="success-icon success-icon--muted">
+        <AppIcon icon={LinkBreak} size={40} weight="duotone" />
+      </div>
+      <h2 className="card__title u-center">This link isn't available</h2>
+      <p className="card__hint u-center" role="status">
+        It has expired or isn't valid. Ask the sender for a new one.
+      </p>
+      <button className="btn btn--block u-mt-14" onClick={onReset}>
+        Send files
+      </button>
+    </div>
+  );
+}
+
+/** Errors that mean the link is gone rather than that something failed. */
+function isGoneMessage(message: string | null | undefined): boolean {
+  return !!message && /no longer exists|has expired|expired/i.test(message);
 }
 
 function receiverStatus(phase: string): string {
