@@ -34,7 +34,7 @@ jobs:
         run: npm run typecheck --workspace frontend
 
       - name: Typecheck backend
-        run: npx tsc --noEmit -p backend
+        run: npm run typecheck --workspace backend
 
       - name: Test
         run: npm test
